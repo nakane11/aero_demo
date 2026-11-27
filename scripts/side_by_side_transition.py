@@ -66,12 +66,21 @@ LOWERED_ARM_BATCH = 'per_angle'
 # 'per_angle' のとき、同じ上腕の角度・脇の開きで掌の向きだけが違う下ろし方を、
 # PALM_FACING_ORDER の順に最大 LOWERED_TARGET_COUNT 個まとめて 1 回のバッチ IK
 # で解き、人ごとのキャッシュ (_person_cache) に置く (試す順は変えない)。上腕は
-# 同じなので障害物の共有で低い下ろし方が解けなくなることはない。バッチ IK の
+# 同じなので障害物の共有で低い下ろし方が解けなくなることはない。ただし人の
+# 前腕・手の甲の障害物 (_forearm_obstacle_slots) も全目標で共有され、手の甲は
+# 掌の向きで違うので、ある向きの掌を握る手が別の向きの手の甲に当たって解けない
+# ことがある (下の GOAL_UNBUNDLED_RETRY)。バッチ IK の
 # 時間は初期値の数よりも呼び出しの回数で決まる。目標 1 つあたりの初期値は
 # GOAL_BUNDLE_ATTEMPTS_PER_POSE。まとめないときもこの数で解き、バッチ IK の形を
 # 1 つにする (形が増えると warmup のコンパイルが実機ノードで約 20 秒延びる)。
 GOAL_BUNDLE_FACINGS = True
 GOAL_BUNDLE_ATTEMPTS_PER_POSE = 128
+# 横並びまで進んだ解が 1 つも無いときだけ、向きの違う下ろし方とまとめて解いた
+# 下ろし方を、まとめずに解き直す (_plan_transition)。解き直しは
+# GOAL_UNBUNDLED_RETRY_TIME_LIMIT [秒] と呼び出し元の締め切りの早い方で打ち切る。
+# 横並びまで解ける試行は解き直さないので、結果・時間は変わらない。
+GOAL_UNBUNDLED_RETRY = True
+GOAL_UNBUNDLED_RETRY_TIME_LIMIT = 4.0
 # 段階 1 の下ろし方ごとの結果 (経路まで) を人ごとのキャッシュに置き、同じ人の
 # 計画で再利用する (実機ノードは、動く前に確保した計画で試した下ろし方を、
 # 動作中に裏で解く計画 refine_transition で解き直さない)。
@@ -2734,7 +2743,9 @@ def _refine_transition(robot, robot_arm, hand, post, turn_deg,
             time_limit=REFINE_TIME_LIMIT, alt_arms=False,
             max_palm_z=(secured_z + LOWERED_HEIGHT_TOLERANCE
                         if PRUNE_HIGH_LOWERINGS and secured_z is not None
-                        else None)))
+                        else None),
+            # 確保済みの解があれば、残りの向きが解けなくても解き直さない。
+            unbundled_retry=not (secured and secured.get('verified'))))
     if secured:
         # 確保済みより腕を上げる計画は採らない。
         results.append(secured)
@@ -2811,7 +2822,7 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
                  use_facing_variants=True, facings=None,
                  yaw_margin_deg=None, deadline=None, cache=None,
                  bundle_facings=None, max_palm_z=None, bundle_first=True,
-                 hint=None):
+                 hint=None, unbundled=False):
     """押し込み姿勢 ``post`` (``solve_post_process`` の結果 dict、向き
     ``turn_deg``) から、つないだ手を人の体の横へ下ろしながら、ロボットも
     人と横並びになる位置・姿勢へ移る waypoint を計画する (段階 1)。
@@ -2835,6 +2846,11 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
     ``hint`` (``arm_deg``・``abduction_deg``・``palm_facing`` の dict、
     予備の解の下ろし方) を与えると、その上腕の角度を含む組・その下ろし方から
     試す (押し込みを解き直した姿勢からの解き直し用)。
+
+    ``unbundled`` (``cache`` があるときだけ) なら、向きの違う下ろし方と
+    まとめて解いた下ろし方 (``cache`` の ``'mixed'`` の印) だけを、まとめずに
+    解き直す (``GOAL_UNBUNDLED_RETRY``)。移動先の候補・下ろし方ごとの結果は
+    まとめた解とは別の鍵で ``cache`` に置く。
 
     Returns
     -------
@@ -2910,6 +2926,11 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
     current = [None]
     # この呼び出しで移動先のバッチ IK を解いた回数。
     n_solved = [0]
+    # まとめない解き直しの移動先の候補・下ろし方ごとの結果は別の鍵に置く
+    # (まとめて解いた結果を使い回さない)。
+    unbundled = unbundled and cache is not None
+    goal_tag = 'goal_unbundled' if unbundled else 'goal'
+    outcome_tag = 'outcome_unbundled' if unbundled else 'outcome'
 
     def lowering_key(lowering):
         return (yaw_key, float(lowering['arm_deg']),
@@ -2972,9 +2993,10 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
     def cached_candidates(lowering):
         """下ろし方 ``lowering`` (目標 3 つとも同じ) の移動先の候補。まとめる
         相手 (``bundles``) と 1 回のバッチ IK で解き、``cache`` に置く。"""
-        key = ('goal',) + lowering_key(lowering)
+        key = (goal_tag,) + lowering_key(lowering)
         if key not in cache:
-            bundle = GOAL_BUNDLE_FACINGS and (bundle_first or n_solved[0] > 0)
+            bundle = (GOAL_BUNDLE_FACINGS and not unbundled
+                      and (bundle_first or n_solved[0] > 0))
             n_solved[0] += 1
             members = [lowering] + ([
                 lw for lw in bundles.get(lowering_key(lowering)[1:], ())
@@ -2994,8 +3016,12 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
             for k, member in enumerate(members):
                 own = sorted([c[:4] + (0,) for c in candidates
                               if slots[c[4]] == k], key=lambda c: c[0])
-                cache[('goal',) + lowering_key(member)] = (
+                cache[(goal_tag,) + lowering_key(member)] = (
                     own, GOAL_X_MARGIN if own else None)
+                if len(members) > 1:
+                    # 向きの違う下ろし方と同じバッチで解いた (手の甲の障害物を
+                    # 共有した) 印。まとめない解き直しの対象にする。
+                    cache[('mixed',) + lowering_key(member)] = True
         candidates, x_margin = cache[key]
         return list(candidates), x_margin
 
@@ -3019,7 +3045,11 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
         ``GOAL_REUSE_OUTCOMES`` なら、同じ人で試し終えた下ろし方は結果を
         再利用する。"""
         single = all(lw is lowerings[0] for lw in lowerings)
-        key = (('outcome',) + lowering_key(lowerings[0])
+        if unbundled and not (single and cache.get(
+                ('mixed',) + lowering_key(lowerings[0]))):
+            # まとめずに解いても同じ (まとめていない) 下ろし方は解き直さない。
+            return False
+        key = ((outcome_tag,) + lowering_key(lowerings[0])
                if cache is not None and GOAL_REUSE_OUTCOMES and single
                else None)
         if key is not None and key in cache:
@@ -3236,7 +3266,8 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
                             # 選ばれない高さ (PRUNE_HIGH_LOWERINGS)
                             continue
                         batches.append([lowerings[j]] * len(lowerings))
-            if cache is not None and GOAL_BUNDLE_FACINGS and free_turn:
+            if (cache is not None and GOAL_BUNDLE_FACINGS and free_turn
+                    and not unbundled):
                 # 同じ上腕の角度・脇の開きの下ろし方を、掌の向きの順
                 # (bundle_facings) で次のものからまとめる相手にする。
                 order = tuple(bundle_facings or facings or ())
@@ -3893,7 +3924,7 @@ def _plan_transition(robot, robot_arm, hand, post, turn_deg,
                      stop_lateral=APPROACH_STOP_LATERAL,
                      approach_kwargs=None,
                      time_limit=None, max_palm_z=None, alt_arms=True,
-                     hint=None):
+                     hint=None, unbundled_retry=True):
     """押し込み姿勢 ``post`` から、つないだ手を人の体の横へ下ろしながら
     ロボットも人と横並びになる位置・姿勢へ移り (段階 1、``_plan_stage1``)、
     さらに台車を人の方へ寄せる (段階 2、``plan_approach``) waypoint を計画する。
@@ -3920,6 +3951,11 @@ def _plan_transition(robot, robot_arm, hand, post, turn_deg,
     元で試すとき)。``hint`` (予備の解の ``palm_facing``・``arm_deg``・
     ``abduction_deg``) を与えると、その掌の向きから、その向きでは
     その下ろし方から試す (``_plan_stage1``)。
+
+    横並びまで進んだ解が 1 つも無ければ、``unbundled_retry`` かつ
+    ``GOAL_UNBUNDLED_RETRY`` なら、向きの違う下ろし方とまとめて解いた下ろし方
+    をまとめずに解き直す (``GOAL_UNBUNDLED_RETRY_TIME_LIMIT`` と締め切りの早い
+    方まで。結果の ``unbundled_retry`` に時間と解けたか)。
     """
     t0 = time.time()
     cache = _person_cache(post, turn_deg, collision_joints, base_limits)
@@ -3953,71 +3989,54 @@ def _plan_transition(robot, robot_arm, hand, post, turn_deg,
     if GOAL_YAW_FALLBACK_DEG and GOAL_YAW_FALLBACK_DEG > GOAL_YAW_MARGIN_DEG:
         margins.append(GOAL_YAW_FALLBACK_DEG)
     results = []
-    done = False
+    # 探索の締め切り (まとめない解き直しの間はその上限との早い方)。
+    limit = [deadline]
 
     def out_of_time():
         _check_stop()
-        return deadline is not None and time.time() >= deadline
+        return limit[0] is not None and time.time() >= limit[0]
+
+    def full(r):
+        return r['verified'] and r['fraction'] >= 1.0
+
     with _upper_body_limit(human_yaw):
-        for margin in margins:
-            # 探索を広げるのは、寄せるなら近くへ寄れなかったとき、寄せないなら
-            # 横並びまで進めた向きが無かったときだけ。
-            if margin != margins[0] and (
-                    any(_approach_ok(r) for r in results) if approach
-                    else done):
-                break
-            for group in groups:
-                if results and out_of_time():
-                    done = True
-                    break
-                palm_limit = max_palm_z
-                heights = [z for z in map(_lowered_palm_z, results)
-                           if z is not None]
-                if PRUNE_HIGH_LOWERINGS and heights:
-                    # これより高い下ろし方は _low_arm_results で外れる。
-                    limit = min(heights) + LOWERED_HEIGHT_TOLERANCE
-                    palm_limit = (limit if palm_limit is None
-                                  else min(palm_limit, limit))
-                result = _plan_stage1(
-                    robot, robot_arm, hand, post, turn_deg,
-                    translated_joints, collision_joints, verification_pairs,
-                    collision_pairs, base_limits,
-                    attempts_per_pose=attempts_per_pose,
-                    facings=group, yaw_margin_deg=margin, deadline=deadline,
-                    cache=cache, bundle_facings=PALM_FACING_ORDER,
-                    max_palm_z=palm_limit, bundle_first=approach,
-                    hint=hint if hint_facing in group else None)
-                result.update(yaw_margin=margin, approach=None)
-                if approach and result['verified'] \
-                        and result['fraction'] >= 1.0 and not out_of_time():
-                    _add_approach(
-                        robot, robot_arm, hand, post, turn_deg, result,
-                        translated_joints, collision_joints,
-                        verification_pairs, collision_pairs, base_limits,
-                        margin, approach_kwargs=approach_kwargs)
-                if margin != margins[0] and result['verified']:
-                    # 探索を広げた解も、終点の台車の向きは元の範囲内
-                    limit = math.radians(GOAL_YAW_MARGIN_DEG) + 0.01
-                    ends = [wp['base_yaw'] - human_yaw
-                            for wp in result['waypoints'][-1:]]
-                    if any(abs(_wrap(e)) > limit for e in ends):
-                        continue
-                results.append(result)
-                ap = result['approach']
-                if (ap and ap['n_waypoints']
-                        and ap['lateral_after'] <= stop_lateral):
-                    done = True
-                    break
-                if (not approach and result['verified']
-                        and result['fraction'] >= 1.0):
-                    # 寄せを解かないなら、横並びまで進んだ最初の向きで終える
-                    done = True
-                    break
-            if done:
-                break
+        _search_facings(
+            robot, robot_arm, hand, post, turn_deg, translated_joints,
+            collision_joints, verification_pairs, collision_pairs,
+            base_limits, attempts_per_pose, approach, groups, margins,
+            stop_lateral, approach_kwargs, max_palm_z, hint, hint_facing,
+            cache, results, limit, out_of_time, human_yaw, unbundled=False)
+        retry = None
+        if (unbundled_retry and GOAL_UNBUNDLED_RETRY
+                and not any(full(r) for r in results)
+                and not out_of_time()):
+            # 横並びまで進めた解が無ければ、向きの違う下ろし方とまとめて解いた
+            # 下ろし方をまとめずに解き直す (手の甲の障害物の共有で解けない
+            # ことがあるため。GOAL_BUNDLE_FACINGS の説明)。
+            t_retry = time.time()
+            retry_deadline = t_retry + GOAL_UNBUNDLED_RETRY_TIME_LIMIT
+            limit[0] = (retry_deadline if deadline is None
+                        else min(deadline, retry_deadline))
+            n_before = len(results)
+            _search_facings(
+                robot, robot_arm, hand, post, turn_deg, translated_joints,
+                collision_joints, verification_pairs, collision_pairs,
+                base_limits, attempts_per_pose, approach, groups, margins,
+                stop_lateral, approach_kwargs, max_palm_z, hint,
+                hint_facing, cache, results, limit, out_of_time, human_yaw,
+                unbundled=True)
+            found = any(full(r) for r in results[n_before:])
+            retry = dict(time=time.time() - t_retry, found=found,
+                         timed_out=time.time() >= limit[0])
+            print('[transition] 掌の向きをまとめずに横並び移動を解き直しました '
+                  '({}、{:.1f} 秒{})。'.format(
+                      '解けた' if found else '解けず', retry['time'],
+                      '、上限で打ち切り' if retry['timed_out'] else ''))
+            limit[0] = deadline
 
     best = min(_low_arm_results(results),
                key=lambda r: _result_key(r, translated_joints, hand))
+    best['unbundled_retry'] = retry
     if alt_arms and approach and not out_of_time():
         with _upper_body_limit(human_yaw):
             _add_alt_arm_approach(
@@ -4044,6 +4063,76 @@ def _plan_transition(robot, robot_arm, hand, post, turn_deg,
     best['timed_out'] = out_of_time()
     best['compute_time'] = time.time() - t0
     return best
+
+
+def _search_facings(robot, robot_arm, hand, post, turn_deg,
+                    translated_joints, collision_joints, verification_pairs,
+                    collision_pairs, base_limits, attempts_per_pose,
+                    approach, groups, margins, stop_lateral, approach_kwargs,
+                    max_palm_z, hint, hint_facing, cache, results, limit,
+                    out_of_time, human_yaw, unbundled=False):
+    """``_plan_transition`` の、掌の向きの組 ``groups`` ごとに段階 1 (と
+    寄せるなら段階 2) を解いて ``results`` に足す探索。``limit`` は締め切りの
+    1 要素のリスト (``_plan_stage1`` に渡す)、``unbundled`` も
+    ``_plan_stage1`` に渡す。"""
+    done = False
+    for margin in margins:
+        # 探索を広げるのは、寄せるなら近くへ寄れなかったとき、寄せないなら
+        # 横並びまで進めた向きが無かったときだけ。
+        if margin != margins[0] and (
+                any(_approach_ok(r) for r in results) if approach
+                else done):
+            break
+        for group in groups:
+            if results and out_of_time():
+                done = True
+                break
+            palm_limit = max_palm_z
+            heights = [z for z in map(_lowered_palm_z, results)
+                       if z is not None]
+            if PRUNE_HIGH_LOWERINGS and heights:
+                # これより高い下ろし方は _low_arm_results で外れる。
+                cap = min(heights) + LOWERED_HEIGHT_TOLERANCE
+                palm_limit = (cap if palm_limit is None
+                              else min(palm_limit, cap))
+            result = _plan_stage1(
+                robot, robot_arm, hand, post, turn_deg,
+                translated_joints, collision_joints, verification_pairs,
+                collision_pairs, base_limits,
+                attempts_per_pose=attempts_per_pose,
+                facings=group, yaw_margin_deg=margin, deadline=limit[0],
+                cache=cache, bundle_facings=PALM_FACING_ORDER,
+                max_palm_z=palm_limit, bundle_first=approach,
+                hint=hint if hint_facing in group else None,
+                unbundled=unbundled)
+            result.update(yaw_margin=margin, approach=None)
+            if approach and result['verified'] \
+                    and result['fraction'] >= 1.0 and not out_of_time():
+                _add_approach(
+                    robot, robot_arm, hand, post, turn_deg, result,
+                    translated_joints, collision_joints,
+                    verification_pairs, collision_pairs, base_limits,
+                    margin, approach_kwargs=approach_kwargs)
+            if margin != margins[0] and result['verified']:
+                # 探索を広げた解も、終点の台車の向きは元の範囲内
+                yaw_limit = math.radians(GOAL_YAW_MARGIN_DEG) + 0.01
+                ends = [wp['base_yaw'] - human_yaw
+                        for wp in result['waypoints'][-1:]]
+                if any(abs(_wrap(e)) > yaw_limit for e in ends):
+                    continue
+            results.append(result)
+            ap = result['approach']
+            if (ap and ap['n_waypoints']
+                    and ap['lateral_after'] <= stop_lateral):
+                done = True
+                break
+            if (not approach and result['verified']
+                    and result['fraction'] >= 1.0):
+                # 寄せを解かないなら、横並びまで進んだ最初の向きで終える
+                done = True
+                break
+        if done:
+            break
 
 
 def comfort_facing_order(post, turn_deg, robot_arm, hand, translated_joints,
