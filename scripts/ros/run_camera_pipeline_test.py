@@ -158,6 +158,11 @@ EARLY_APPROACH_TRANSITION_TIME = 8.0
 # れば待たずに予備 (裏の計画・確保済みの解) を使う。
 TRANSITION_RESOLVE_TIME_LIMIT = 6.0
 
+# 接近中の横並び移動が解けなかったときも、押し込みを解き直せたらその姿勢から
+# 横並び移動を解き直す (予備が無いので、握った後に最大この時間 [秒] 待つ。
+# 待ちは握って待つ時間 --side-by-side-delay と重なる)。
+TRANSITION_RESOLVE_FALLBACK_WAIT = 4.0
+
 # 差し出しの確定に要る掌の静止時間 [秒]。スコアが OFFER_FAST_STILLNESS_SCORE
 # 以上の手は OFFER_FAST_STILLNESS_WINDOW で確定する (閾値ぎりぎりの手は
 # epp.STILLNESS_WINDOW のまま)。本物の差し出しの確定時のスコアは多くが 0.8
@@ -3400,7 +3405,9 @@ class HandshakePipelineNode(object):
         計画の押し込み姿勢から解いた横並び移動に解き直しの関節角の差を足すと
         (``_execute_transition``)、途中の姿勢は干渉・人の腕の楽さを確かめて
         いないため。裏の計画 (寄せ) がまだ動いていれば、その結果を予備に残す
-        ため解き直さない。"""
+        ため解き直さない。接近中の横並び移動が解けなかったときも解き直す
+        (job は ``_start_early_transition`` が残す。予備が無いので、
+        呼び出し元は ``TRANSITION_RESOLVE_FALLBACK_WAIT`` まで結果を待つ)。"""
         worker = self.planner.worker
         if worker is None or not worker.alive():
             return
@@ -3451,11 +3458,34 @@ class HandshakePipelineNode(object):
                 and refined['fraction'] >= secured.get('fraction', 0.0)
                 else secured)
 
-    def _resolved_transition_waypoints(self, motion, press_wp):
+    def _early_transition_failed(self, motion):
+        """接近の実行中に解いた横並び移動が、解けずに終わっているか (解いて
+        いない・まだ解いている・解けたなら False)。"""
+        with self._lock:
+            pending = self._early_transitions.get(id(motion))
+            transition = motion.get('transition') or {}
+        return (pending is not None and pending.is_set()
+                and not transition.get('verified'))
+
+    def _should_resolve(self, motion, refined):
+        """押し込みの姿勢から横並び移動を解き直すか: 押し込みを解き直せた
+        (``refined``) か、接近中の横並び移動が解けなかったとき (押し込み姿勢を
+        解き直せなくても、寄せまで解く探索は接近中の探索と違う解を見つける
+        ことがある)。"""
+        return bool(refined) or self._early_transition_failed(motion)
+
+    def _has_pending_resolve(self, motion):
+        """``motion`` の押し込み後の解き直し (``_start_transition_resolve``) を
+        頼んでいて、まだ結果を受け取っていないか。"""
+        with self._lock:
+            return id(motion) in self._resolve_jobs
+
+    def _resolved_transition_waypoints(self, motion, press_wp, timeout=0.0):
         """``_start_transition_resolve`` の解き直しが横並びまで解けていればその
         waypoint、でなければ None (呼び出し元は裏の計画・確保済みの解に差を
         足して使う)。解き直しを始めた押し込みの姿勢が実行した ``press_wp``
-        と違えば (行けるところまで押し込んで待つ間の合わせ直しなど) 使わない。"""
+        と違えば (行けるところまで押し込んで待つ間の合わせ直しなど) 使わない。
+        ``timeout`` [秒] まで解き直しの終わりを待つ (既定は待たない)。"""
         with self._lock:
             entry = self._resolve_jobs.pop(id(motion), None)
         if entry is None:
@@ -3472,8 +3502,9 @@ class HandshakePipelineNode(object):
                                  reason='press_changed',
                                  elapsed=time.time() - t0))
             return None
-        # 終わっていなければ待たない (予備に差を足す方で動く)。
-        message = worker.wait(job_id, timeout=0.0)
+        # 終わっていなければ timeout まで待つ (既定は待たず、予備に差を足す方で
+        # 動く)。
+        message = worker.wait(job_id, timeout=timeout)
         record = dict(event='transition_resolve', elapsed=time.time() - t0)
         if message is None or message[0] != 'refine':
             worker.cancel(job_id)
@@ -3599,6 +3630,12 @@ class HandshakePipelineNode(object):
                 with self._lock:
                     if transition is not None:
                         motion['transition'] = transition
+                        if not transition['verified']:
+                            # 解けなくても、押し込みを解き直せたらその姿勢から
+                            # 解き直す (_start_transition_resolve) ために job を
+                            # 残す (解けたときは裏の計画の始めで残す)。
+                            self._transition_jobs = {id(motion): job}
+                            self._resolve_jobs = {}
                 done.set()
             self._resave_motion(motion)
             if refine_job is not None:
@@ -3624,9 +3661,6 @@ class HandshakePipelineNode(object):
             waypoints = transition_waypoints(motion)
             # id は使い回されうるので、待ち終えたら外す。
             self._early_transitions.pop(id(motion), None)
-        if not waypoints:
-            print('[execute] 横並び移動が解けなかったため、押し込みで終えます '
-                  '。')
         return waypoints
 
     def _save_attempt(self, joint_positions, palms, result, motion):
@@ -4808,7 +4842,8 @@ class HandshakePipelineNode(object):
                     press_waypoints, joint_names)
             # 横並び移動は接近中に解くのでまだ解いていないことがある
             # (裏の計画の job が無ければ _start_transition_resolve は何もしない)。
-            if self.args.press_in_refine and refined is not None:
+            if self.args.press_in_refine and self._should_resolve(
+                    motion, refined is not None):
                 self._start_transition_resolve(
                     motion, press_waypoints[-1], joint_names)
             self._set_hand_tracking(False)
@@ -4848,8 +4883,27 @@ class HandshakePipelineNode(object):
         early_waypoints = self._wait_early_transition(motion)
         if early_waypoints is not None:
             transition_waypoints_ = early_waypoints
-        do_transition = (transition_waypoints_
-                         and reach_boundary < len(display_waypoints))
+        pressed = reach_boundary < len(display_waypoints)
+        resolved = None
+        if (pressed and not transition_waypoints_
+                and self._has_pending_resolve(motion)):
+            # 接近中の横並び移動は解けなかったが、押し込みを解き直した姿勢から
+            # 解き直している: 予備が無いので終わるまで待つ (握って待つ時間と
+            # 重なる)。
+            self._set_activity(STAGE_TRANSITION_WAIT)
+            t_wait = time.time()
+            resolved = self._resolved_transition_waypoints(
+                motion, press_waypoints[-1],
+                timeout=TRANSITION_RESOLVE_FALLBACK_WAIT)
+            print('[execute] 接近中に解けなかった横並び移動を、押し込み後の姿勢'
+                  'から{} (待ち {:.1f} 秒)。'.format(
+                      '解き直せました' if resolved else '解き直せませんでした',
+                      time.time() - t_wait))
+            if resolved:
+                transition_waypoints_ = resolved
+        if early_waypoints is not None and not transition_waypoints_:
+            print('[execute] 横並び移動が解けなかったため、押し込みで終えます。')
+        do_transition = transition_waypoints_ and pressed
 
         if (self.args.grasp_capture_duration > 0
                 and reach_boundary < len(display_waypoints)):
@@ -4870,8 +4924,9 @@ class HandshakePipelineNode(object):
             # 押し込み後の姿勢から解き直せていればそれ (差は足さない)、
             # でなければ裏の計画・確保済みの解に押し込みの解き直しの差を足す。
             planned_press_wp = display_waypoints[-1]
-            resolved = self._resolved_transition_waypoints(
-                motion, press_waypoints[-1])
+            if resolved is None:
+                resolved = self._resolved_transition_waypoints(
+                    motion, press_waypoints[-1])
             if resolved is not None:
                 with self._lock:
                     stop = self._refine_stops.get(id(motion))
@@ -7113,7 +7168,8 @@ class HandshakePipelineNode(object):
         self._set_hand_tracking(False)
         self._set_activity(STAGE_PRESS_IN)
         self._send_base_trajectory(base_points, list(times), wait=False)
-        if use_refined and resolve_motion is not None:
+        if (resolve_motion is not None
+                and self._should_resolve(resolve_motion, use_refined)):
             self._start_transition_resolve(resolve_motion, press_wps[-1],
                                            joint_names)
         record = dict(
