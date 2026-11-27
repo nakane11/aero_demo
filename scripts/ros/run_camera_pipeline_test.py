@@ -269,6 +269,10 @@ WALK_TURN_RATE = math.radians(20.0)  # [rad/s]
 WALK_TURN_TOLERANCE = math.radians(1.0)
 # 回した後に測り直して回し直す回数の上限 (1 回目を含む)。
 WALK_TURN_ATTEMPTS = 2
+# 横並び移動が解けなくても押し込んで握れていれば、押し込みの姿勢のまま前進の
+# 向きへ回って前進する。腕を前へ出したまま回るので、回す角度がこれ [rad] を
+# 超えるときは前進せず手を離して終える (人の腕を大きく振り回さないため)。
+WALK_WITHOUT_TRANSITION_MAX_TURN = math.radians(45.0)
 SPEECH_WALK_FORWARD_TEXT = '一緒に前に進みましょう'
 # 前進の後、手を離して RELEASE_WAIT_TIME 待ち、初期姿勢へ戻しながら
 # RELEASE_BACK_DISTANCE 下がる (腕と台車の所要時間は RELEASE_BACK_MIN_TIME 以上)。
@@ -4901,14 +4905,18 @@ class HandshakePipelineNode(object):
                       time.time() - t_wait))
             if resolved:
                 transition_waypoints_ = resolved
-        if early_waypoints is not None and not transition_waypoints_:
-            print('[execute] 横並び移動が解けなかったため、押し込みで終えます。')
         do_transition = transition_waypoints_ and pressed
+        # 横並び移動が解けなくても押し込めていれば、押し込みの姿勢のまま前進する。
+        walk_without_transition = (pressed and not do_transition
+                                   and early_waypoints is not None)
+        if walk_without_transition:
+            print('[execute] 横並び移動が解けなかったため、押し込みの姿勢のまま'
+                  '向きを直して前進します。')
 
         if (self.args.grasp_capture_duration > 0
                 and reach_boundary < len(display_waypoints)):
             duration = self.args.grasp_capture_duration
-            if do_transition:
+            if do_transition or walk_without_transition:
                 # 握って待つ残りの時間の中で撮る。
                 duration = min(duration, press_end_time
                                + self.args.side_by_side_delay - time.time())
@@ -4943,6 +4951,24 @@ class HandshakePipelineNode(object):
                 hold_neck=hand_followed)
             self._walk_forward(WALK_FORWARD_DISTANCE)
             self._release_and_back_off(RELEASE_BACK_DISTANCE)
+        elif walk_without_transition:
+            self._set_activity(STAGE_TRANSITION_WAIT)
+            wait = press_end_time + self.args.side_by_side_delay - time.time()
+            if wait > 0:
+                rospy.sleep(wait)
+            dyaw, source = self._walk_heading_error()
+            if (dyaw is not None
+                    and abs(dyaw) > WALK_WITHOUT_TRANSITION_MAX_TURN):
+                print('[execute] 前進の向きまで {:+.1f}deg 回る必要があり、押し'
+                      '込みの姿勢のまま回るには大きい (上限 {:.0f}deg、{}) ため、'
+                      '前進せずに手を離します。'.format(
+                          math.degrees(dyaw),
+                          math.degrees(WALK_WITHOUT_TRANSITION_MAX_TURN),
+                          source))
+                self._release_and_back_off(RELEASE_BACK_DISTANCE)
+            else:
+                self._walk_forward(WALK_FORWARD_DISTANCE)
+                self._release_and_back_off(RELEASE_BACK_DISTANCE)
 
         print('[execute] 実行を終了しました。')
 
@@ -4996,8 +5022,9 @@ class HandshakePipelineNode(object):
         self.ri.wait_interpolation()
 
     def _walk_forward(self, distance):
-        """横並びの後、手をつないだまま台車だけを ``distance`` [m] 前 (台車の
-        +x) へ進める。腕・脚には指令を送らず横並びの姿勢のまま、前進の向きへ
+        """横並びの後 (横並び移動が解けなければ押し込みの後)、手をつないだまま
+        台車だけを ``distance`` [m] 前 (台車の
+        +x) へ進める。腕・脚には指令を送らず今の姿勢のまま、前進の向きへ
         回りながら ``SPEECH_WALK_FORWARD_TEXT`` を発話し、発話し終わってから
         進む。首は顔を追わず正面 (首の関節を全て 0) へ向ける。"""
         self._set_activity(STAGE_WALK_FORWARD)
