@@ -181,6 +181,9 @@ class ScanOdometry(object):
         # (時刻, 推定した姿勢, その時刻の odom_delta, 照合が通ったか)
         self.history = [(float(ref_stamp), np.zeros(3), np.zeros(3), True)]
         self.n_fallback = 0
+        # 品質が足りず odom の予測で埋めたスキャンが続いた数 (今と最大)。
+        self.fallback_run = 0
+        self.max_fallback_run = 0
 
     def update(self, points, stamp, odom_delta):
         """時刻 ``stamp`` のスキャン ``points`` (台車系) で推定を進め、
@@ -206,9 +209,13 @@ class ScanOdometry(object):
                     or math.hypot(moved[0], moved[1]) > self._key_distance):
                 self._key_pose = pose
                 self._key_points = np.asarray(points, dtype=np.float64)
+            self.fallback_run = 0
         else:
             pose = predicted
             self.n_fallback += 1
+            self.fallback_run += 1
+            self.max_fallback_run = max(self.max_fallback_run,
+                                        self.fallback_run)
         self.history.append((float(stamp), pose, odom_delta, ok))
         if len(self.history) > self._history_size:
             del self.history[0]

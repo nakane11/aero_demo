@@ -373,6 +373,15 @@ RETARGET_DETECTION_MAX_AGE = 0.5  # [s]
 RETARGET_SCAN_MAX_GAP = 0.2  # [s]
 # スキャンを順につなぐ照合 (scan_matching.ScanOdometry) の処理間隔。
 SCAN_ODOMETRY_PERIOD = 0.05  # [s]
+# スキャンの時刻の odom の TF が届くまで待つ上限。
+SCAN_ODOMETRY_TF_WAIT = 0.1  # [s]
+# 押し込み前の補正で、順につないだ照合と一度に合わせる照合がこれより食い違えば
+# ログに残す (使うのは順につないだ照合)。
+SCAN_CHAIN_DISAGREE_DISTANCE = 0.05  # [m]
+SCAN_CHAIN_DISAGREE_ANGLE = math.radians(2.0)
+# 順につないだ照合が odom の予測で埋めたスキャンがこの数以上続いていたら
+# (40 Hz で約 0.25 秒)、押し込み前の補正は一度に合わせる照合 (通れば) を使う。
+SCAN_CHAIN_MAX_FALLBACK_RUN = 10
 
 # 押し込み直前の台車の位置補正 (_correct_base_residual)。yaw は補正で収束しない
 # ので許容 5° 以内は補正しない (指令 0)。
@@ -1950,6 +1959,7 @@ class HandshakePipelineNode(object):
         self._scan_odometry = None
         self._scan_odometry_start = None
         self._scan_odometry_updates = 0
+        self._scan_odometry_skips = 0  # odom・点群が引けず飛ばしたスキャン
         self._scan_odometry_lock = threading.Lock()
         # 直近に送った台車ゴールの計画 (_execute_waypoint_segment): 区間先頭基準の
         # 累積 [dx, dy, dyaw]・time_list・送信時の odom・送信時刻。
@@ -6755,6 +6765,7 @@ class HandshakePipelineNode(object):
             self._scan_odometry = odometry
             self._scan_odometry_start = self._planar_pose(odom)
             self._scan_odometry_updates = 0
+            self._scan_odometry_skips = 0
         stop = threading.Event()
         thread = threading.Thread(
             target=self._scan_odometry_loop, args=(odometry, stop, ref_msg),
@@ -6774,8 +6785,14 @@ class HandshakePipelineNode(object):
             last_msg = msg
             try:
                 points = self._scan_points(msg)
-                odom = self._strict_odom_pose(msg.header.stamp)
+                # スキャンの時刻は届いた時点で odom の TF より先にある (実機で
+                # 1〜22 ms、11/30) ので、すぐに引くと毎回外挿で失敗する。届く
+                # まで少し待つ。
+                odom = self._strict_odom_pose(
+                    msg.header.stamp, timeout=SCAN_ODOMETRY_TF_WAIT)
                 if points is None or odom is None:
+                    with self._scan_odometry_lock:
+                        self._scan_odometry_skips += 1
                     continue
                 with self._scan_odometry_lock:
                     if self._scan_odometry is not odometry:
@@ -6790,12 +6807,14 @@ class HandshakePipelineNode(object):
                     .format(exc))
             stop.wait(SCAN_ODOMETRY_PERIOD)
 
-    def _strict_odom_pose(self, stamp):
-        """時刻 ``stamp`` の odom <- base_link の ``[x, y, yaw]`` (その時刻で引けな
-        ければ None。``_lookup_odom_from_base`` と違い最新で代用しない)。"""
+    def _strict_odom_pose(self, stamp, timeout=0.0):
+        """時刻 ``stamp`` の odom <- base_link の ``[x, y, yaw]`` (``timeout`` 秒
+        待っても引けなければ None。``_lookup_odom_from_base`` と違い最新で代用
+        しない)。"""
         try:
             transform = self.tf_buffer.lookup_transform(
-                ODOM_FRAME, self.args.base_frame, stamp)
+                ODOM_FRAME, self.args.base_frame, stamp,
+                rospy.Duration(timeout))
         except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
                 tf2_ros.ExtrapolationException):
             return None
@@ -6807,10 +6826,13 @@ class HandshakePipelineNode(object):
         with self._scan_odometry_lock:
             odometry = self._scan_odometry
             self._scan_odometry = None
+            updates = self._scan_odometry_updates
+            skips = self._scan_odometry_skips
         if odometry is not None:
             log_debug('[execute][scan] スキャンを順につなぐ照合を終了しました '
-                      '(照合の品質不足で odom の予測を使ったスキャン {} 件)。'
-                      .format(odometry.n_fallback))
+                      '(処理したスキャン {} 件、TF が引けず飛ばした {} 件、照合の'
+                      '品質不足で odom の予測を使った {} 件)。'
+                      .format(updates, skips, odometry.n_fallback))
 
     def _hover_base_error(self, start_odom_coords, final_traj_point, ref_scan,
                           exclude_centers):
@@ -6854,6 +6876,7 @@ class HandshakePipelineNode(object):
             if self._scan_odometry is None:
                 return None
             count = self._scan_odometry_updates
+            skips = self._scan_odometry_skips
         deadline = time.time() + wait
         while time.time() < deadline and not rospy.is_shutdown():
             with self._scan_odometry_lock:
@@ -6866,8 +6889,16 @@ class HandshakePipelineNode(object):
                     break
             rospy.sleep(0.01)
         else:
+            with self._scan_odometry_lock:
+                new = self._scan_odometry_updates - count
+                new_skips = self._scan_odometry_skips - skips
+            log_debug('[execute][scan] 順につないだ照合が {:.1f} 秒以内に {} 件'
+                      '進まなかった (進んだ {} 件、TF が引けず飛ばした {} 件)。'
+                      .format(wait, min_new, new, new_skips))
             return None
         if not ok:
+            log_debug('[execute][scan] 順につないだ照合の最新のスキャンは品質不足 '
+                      '(odom の予測で埋めた)。')
             return None
         # 照合の原点 (基準スキャンの時刻の odom) と start_odom の差を odom で埋める
         # (どちらも台車が止まっている間なので差はほぼ 0)。
@@ -7307,8 +7338,9 @@ class HandshakePipelineNode(object):
         """台車を動かさずに、押し込み前の補正の目標までの残差を測る。
 
         ``start_odom`` は区間先頭の odom の姿勢、``plan`` は接近区間の台車の
-        目標 (区間先頭基準 ``[dx, dy, dyaw]``)。実際の姿勢は ``ref_scan`` との
-        照合、だめなら順につないだ照合、どちらも無ければ odom。目標は
+        目標 (区間先頭基準 ``[dx, dy, dyaw]``)。実際の姿勢は順につないだ照合
+        (途中を続けて odom で埋めていて ``ref_scan`` との照合が通ればそちら)、無ければ
+        ``ref_scan`` との照合、どちらも無ければ odom。目標は
         ``plan`` (向きは許容内なら今の向き)、``palm_anchor`` があればその掌を
         計画どおりに見る位置。
 
@@ -7318,32 +7350,68 @@ class HandshakePipelineNode(object):
         odom_delta = scan_matching.relative(
             start_odom, self._odom_pose(self.ri.odom))
         actual, source = odom_delta, 'odom'
+        # 順につないだ照合を優先する。基準スキャンと一度に合わせる照合は、
+        # 大きく動いた後に人が多いと、odom のずれから間違った位置へ収束した
+        # まま品質の判定を通ることがある (tools/eval_scan_chain_crowd.py)。
+        # ただし順につないだ照合が途中のスキャンを続けて odom の予測で埋めて
+        # いれば (速く回っている間に照合が落ちたなど)、その間の odom のずれ
+        # (回転中は実機より先行する) が残っているので、一度に合わせる照合が
+        # 通ればそちらを使う (以前と同じ)。1 件だけ埋めた程度ではずれはほぼ
+        # 残らず、人だかりで外れた一度の照合を選ぶほうが悪い (11/30 の合成)。
+        chained = self._chained_scan_delta(start_odom)
+        with self._scan_odometry_lock:
+            odometry = self._scan_odometry
+            n_fallback = 0 if odometry is None else odometry.n_fallback
+            fallback_run = (0 if odometry is None
+                            else odometry.max_fallback_run)
+        scan_delta = None
         if ref_scan is not None:
             scan_delta = self._match_scan(
                 ref_scan, odom_delta, exclude_centers, attempt, plan)
-            if scan_delta is not None:
-                actual, source = scan_delta, 'scan'
-            else:
-                # 大きく回った後は基準スキャンとの重なりが減って照合が通らない
-                # ことが多いので、順につないだ照合を使う。
-                chained = self._chained_scan_delta(start_odom)
-                if chained is not None:
-                    actual, source = chained, 'scan_chain'
-                    slip = scan_matching.relative(odom_delta, chained)
-                    self._log_debug(dict(
-                        event='scan_correction', attempt=attempt,
-                        ok=True, chained=True,
-                        plan=[float(v) for v in plan],
-                        odom_delta=[float(v) for v in odom_delta],
-                        scan_delta=[float(v) for v in chained],
-                        slip=[float(v) for v in slip]))
-                    log_debug('[execute][scan] attempt={} 順につないだ照合'
-                              'で代用: 実際の移動 ({:+.3f}m, {:+.3f}m, '
-                              '{:+.1f}deg) -> スリップ ({:+.3f}m, '
-                              '{:+.3f}m, {:+.1f}deg)'.format(
-                                  attempt, chained[0], chained[1],
-                                  math.degrees(chained[2]), slip[0],
-                                  slip[1], math.degrees(slip[2])))
+        if (chained is not None and scan_delta is not None
+                and fallback_run >= SCAN_CHAIN_MAX_FALLBACK_RUN):
+            gap = scan_matching.relative(chained, scan_delta)
+            self._log_debug(dict(
+                event='scan_correction_chain_skipped', attempt=attempt,
+                n_fallback=int(n_fallback), fallback_run=int(fallback_run),
+                direct_gap=[float(v) for v in gap]))
+            log_debug('[execute][scan] attempt={} 順につないだ照合は odom で'
+                      '埋めたスキャンが最大 {} 件続いた (計 {} 件) ので、一度の'
+                      '照合を使用 (差 ({:+.3f}m, {:+.3f}m, {:+.1f}deg))'.format(
+                          attempt, fallback_run, n_fallback, gap[0], gap[1],
+                          math.degrees(gap[2])))
+            chained = None
+        if chained is not None:
+            actual, source = chained, 'scan_chain'
+            slip = scan_matching.relative(odom_delta, chained)
+            gap = (None if scan_delta is None
+                   else scan_matching.relative(chained, scan_delta))
+            disagree = gap is not None and (
+                math.hypot(gap[0], gap[1]) > SCAN_CHAIN_DISAGREE_DISTANCE
+                or abs(gap[2]) > SCAN_CHAIN_DISAGREE_ANGLE)
+            self._log_debug(dict(
+                event='scan_correction', attempt=attempt,
+                ok=True, chained=True,
+                plan=[float(v) for v in plan],
+                odom_delta=[float(v) for v in odom_delta],
+                scan_delta=[float(v) for v in chained],
+                slip=[float(v) for v in slip],
+                direct_gap=(None if gap is None
+                            else [float(v) for v in gap]),
+                disagree=bool(disagree)))
+            log_debug('[execute][scan] attempt={} 順につないだ照合を使用: '
+                      '実際の移動 ({:+.3f}m, {:+.3f}m, {:+.1f}deg) -> '
+                      'スリップ ({:+.3f}m, {:+.3f}m, {:+.1f}deg){}'.format(
+                          attempt, chained[0], chained[1],
+                          math.degrees(chained[2]), slip[0], slip[1],
+                          math.degrees(slip[2]),
+                          '' if gap is None else
+                          ' / 一度の照合との差 ({:+.3f}m, {:+.3f}m, '
+                          '{:+.1f}deg){}'.format(
+                              gap[0], gap[1], math.degrees(gap[2]),
+                              ' (食い違い)' if disagree else '')))
+        elif scan_delta is not None:
+            actual, source = scan_delta, 'scan'
         # 向きは許容を超えたときだけ直す (yaw の補正はキックで打ち消される)。
         yaw_error = scan_matching.wrap_angle(plan[2] - actual[2])
         target = np.asarray(plan, dtype=np.float64).copy()
