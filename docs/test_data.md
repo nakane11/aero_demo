@@ -27,6 +27,8 @@ data/
 | 境界の試行で改善・悪化したか | `real/2026-10-15/trial2_side_by_side/` | 成功しない回が多い境界のケース。何回か回して成功率で比べ、1 回の失敗を回帰とみなさない |
 | IK・軌道計画・横並びの成功率を実機の人で前後比較 | `real/2026-10-13/logs/` の 22 試行 (+ `real/2026-10-15/logs/` の 2 試行、`real/2026-10-22/logs/*` の 13 試行) | `tools/ros/resolve_saved_trials.py` で保存した skeletons/palms の JSON を解き直す (下記) |
 | 差し出し判定 (どちらの手か・見逃し・誤トリガー) | `real/2026-09-30_session1/` (ラベル 167 件)、`real/2026-09-30_session3/` (差し出し無し) | `tools/tune_offer_selector.py` などで抽出フレームを評価する ([dev_tools.md](dev_tools.md)) |
+| 複数人のときに差し出した人を見つけるか (見張り・見渡し・遠くを塗る) | `synthetic/multi_person_offer_20261127/` | `closed_loop/run_scene.sh` で閉ループの合成を流す (下の「合成データ」) |
+| 人だかりで押し込み前の台車の補正 (スキャン照合) が正しいか | `synthetic/scan_correction_20261130/` | `run_scan_scene.sh` で実行まで流し、`tools/eval_scan_sim_truth.py` で本当の移動量と比べる (下の「合成データ」) |
 
 - 切り出し bag の再生では、骨格検出が毎回少しずつ違うフレームで差し出しを判定するので、掌の向きが実機と数度〜数十度ずれる。結果は実機との一致ではなく、ARMED になった手と IK・軌道計画の成否で見る。
 - 再生は `--no-robot-interface` で回すので、scan による台車位置の補正、押し込み直前の解き直し、実機での実行は試されない。これらを確かめるには実機が要る。
@@ -176,6 +178,28 @@ python3 tools/ros/clip_bag.py \
 | `random_human_poses/` ほか 3 つ | 40 人ぶん。IK 結果は古いコードのもの。今のコードで評価するときは `scripts/run_pipeline_test.py` で作り直す (seed を指定すれば再現できる) |
 | `label_backup_20260902/` | 2026-09-02 時点の掌 JSON (100 人) のバックアップ |
 | `seed0_ik_targets/` | **IK・軌道計画・横並び移動のパラメータを変えたときの前後比較用 (日常はこれを使う)**。下記 |
+| `multi_person_offer_20261127/` | 複数人の差し出しの閉ループ合成 (8.6 GB)。下記 |
+| `scan_correction_20261130/` | 人だかりでの押し込み前の補正 (スキャン照合) の閉ループ合成 (0.8 GB)。下記 |
+
+### 閉ループの合成 (`multi_person_offer_20261127/`・`scan_correction_20261130/`)
+
+`tools/ros/crowd_sim_camera.py` が、偽のコントローラ (`tools/ros/fake_aero_controllers.py`) の
+首・台車の姿勢から、部屋 (7 x 6 m、床・壁・箱) と実機の bag から切り抜いた人の点群を描いて
+カラー・深度を出す。首を振れば画像も変わるので、録画の再生では試せない見張り・見渡しを確かめられる。
+専用の roscore で動かし、実機にはつながない。各ディレクトリの `README.md` に場面と結果がある。
+
+- `multi_person_offer_20261127/`: ほかの人を選んでいる間に見渡しで差し出した人を見つける場面
+  (`closed_loop/scene1_side_glance` など 4 つ)、計画まで。`VIEW=1` でノードの画面 (ポート 8090) で見られる。
+  `crowd_bag_v2/` は人だかりを重ねた bag (再生用)。この場面の人は差し出しの確定までは通るが、
+  IK は解けないことが多い (実行までは流せない)。
+- `scan_correction_20261130/`: `crowd_sim_camera.py --scan` で実機と同じ形の /scan を出し、
+  odom の増分に係数を掛けたスリップで本当の台車の姿勢を積む。スキャンにだけ出る歩く人も足せる。
+  `--auto-execute` で補正・押し込みまで流し、ノードが測った移動量を本当の移動量と比べる。
+  差し出す人は計画が通った 11/30 の実機の試行2 が素材。合成では hover での手の検出し直しは
+  毎回失敗する (近距離の人の描き方のため)。部屋は実際より手がかりが少ないので、歩く人 30 人以上は
+  実機より厳しい条件になる。
+- 人の切り抜きのキャッシュは `~/work/crowd_data/cache` (`tools/crowd_sim_prepare.py` が使う)。
+  場面の JSON から pkl を作り直すときに要る (消えたら bag から切り抜き直す)。
 
 ### `seed0_ik_targets/` (固定の比較セット)
 
