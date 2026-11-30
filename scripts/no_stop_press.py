@@ -593,6 +593,110 @@ def splice_in_dwell(track, t_s, t_hover, hover_angles, new_angles,
     return angles, velocities, times, ratio
 
 
+# ゆっくり hover へ向かう経路 (``slow_approach``) の途中の点 (今の姿勢から hover
+# までの割合) と、行き過ぎ・後戻りの許容 [rad]。
+SLOW_APPROACH_FRACTIONS = (0.4, 0.7, 0.9, 1.0)
+SLOW_APPROACH_TOLERANCE = 2e-3
+SLOW_APPROACH_SAMPLES = 200
+SLOW_APPROACH_SCALES = (1.0, 0.75, 0.5, 0.35)
+
+
+def excursion(track, t_start, t_end, start, goal,
+              samples=SLOW_APPROACH_SAMPLES):
+    """``track`` の ``t_start``〜``t_end`` で、関節ごとに ``start`` から ``goal``
+    へ向かう向きの後戻りの最大と ``goal`` の行き過ぎの最大 [rad] の大きい方
+    (``goal`` とほとんど同じ関節は ``start`` から離れた量)。"""
+    start = np.asarray(start, dtype=np.float64)
+    goal = np.asarray(goal, dtype=np.float64)
+    sign = np.sign(goal - start)
+    total = sign * (goal - start)
+    still = total < SLOW_APPROACH_TOLERANCE
+    best = np.zeros_like(start)
+    worst = np.zeros_like(start)
+    for t in np.linspace(t_start, t_end, samples):
+        position = track.state(t)[0]
+        progress = sign * (position - start)
+        worst = np.maximum(worst, best - progress)
+        worst = np.maximum(worst, progress - total)
+        worst[still] = np.maximum(worst[still],
+                                  np.abs(position - start)[still])
+        best = np.maximum(best, progress)
+    return worst
+
+
+def monotone_toward(track, t_start, t_end, start, goal, reference=None,
+                    tolerance=SLOW_APPROACH_TOLERANCE):
+    """``track`` の ``t_start``〜``t_end`` で、どの関節も ``start`` から ``goal``
+    への後戻り・行き過ぎ (``excursion``) が ``tolerance`` [rad] (``reference``
+    (関節ごとの今の動きの量) があればそれに ``tolerance`` を足した量) 以内か。"""
+    limit = tolerance + (0.0 if reference is None
+                         else np.asarray(reference, dtype=np.float64))
+    return bool(np.all(excursion(track, t_start, t_end, start, goal)
+                       <= limit))
+
+
+def slow_hover_press_splice(track, t_s, t_arrive, press_angles, press_times,
+                            max_vel, catchup):
+    """ゆっくり hover へ向かっている腕の軌道 ``track`` を ``t_s`` で差し替え、
+    hover (``press_angles[0]``) を通って押し込み ``press_angles[1:]`` へ続ける
+    ゴール。``press_times`` は hover -> press_angles[1] -> ... の区間の時間。
+
+    hover に着く時刻は、予定 ``t_arrive`` が ``catchup`` 秒より先なら
+    ``t_s + catchup`` を先に試し (待たずに寄せる)、次に ``t_arrive``。hover
+    までのつなぎの後戻り・行き過ぎが、そのまま hover へ向かったとき (``track``)
+    より大きくならないものを採る。どれもだめ (腕がもう hover のほぼ真上で遅く、
+    hover を速さを持って通るつなぎが後戻りする) なら hover を飛ばして
+    ``press_angles[1]`` へ直接つなぐ。
+    Returns: ``(angles, velocities, times, 上限比, hover を通るか)``。
+    """
+    position, _ = track.state(t_s)
+    hover = np.asarray(press_angles[0], dtype=np.float64)
+    reference = excursion(track, t_s, max(track.end, t_s) + 0.1, position,
+                          hover)
+    candidates = [t_arrive]
+    if t_arrive - t_s > catchup:
+        candidates.insert(0, t_s + catchup)
+    for t_hover in candidates:
+        angles, velocities, times, ratio = splice_in_dwell(
+            track, t_s, t_hover, hover, press_angles[1:], press_times,
+            max_vel)
+        candidate = track.spliced(t_s, angles, velocities, times)
+        if monotone_toward(candidate, t_s, t_s + times[0], position, hover,
+                           reference=reference):
+            return angles, velocities, times, ratio, True
+    angles, velocities, times, ratio = splice_at_entry(
+        track, t_s, press_angles[1:], press_times, max_vel)
+    return angles, velocities, times, ratio, False
+
+
+def slow_approach(track, t_s, hover_angles, duration, max_vel,
+                  reference=None):
+    """送った腕の軌道 ``track`` を ``t_s`` で差し替え、今の姿勢から hover まで
+    ``SLOW_APPROACH_FRACTIONS`` の点を通って ``duration`` 秒かけてだんだん遅く
+    向かい、hover で止まるゴール。後戻り・行き過ぎが ``reference`` (関節ごと、
+    今の動きの ``excursion``。None なら 0) を超えないものが作れなければ時間を
+    縮めて作り直し (``SLOW_APPROACH_SCALES``)、それでもだめなら None。
+
+    今の速さのまま到着だけを遅らせる (hover 1 点で時間を延ばす) と、3 次の
+    つなぎが hover を大きく行き過ぎて戻る。Returns: ``(angles, velocities,
+    times)`` (times の先頭が t_s から最初の点まで) or None。
+    """
+    start, velocity = track.state(t_s)
+    hover = np.asarray(hover_angles, dtype=np.float64)
+    angles = [start + (hover - start) * s for s in SLOW_APPROACH_FRACTIONS]
+    for scale in SLOW_APPROACH_SCALES:
+        times = [duration * scale / len(angles)] * len(angles)
+        times, velocities, _ = fit_bridge(start, velocity, angles, times,
+                                          max_vel)
+        velocities = np.asarray(velocities, dtype=np.float64).copy()
+        velocities[-1] = 0.0
+        candidate = track.spliced(t_s, angles, velocities, times)
+        if monotone_toward(candidate, t_s, t_s + float(np.sum(times)) + 0.1,
+                           start, hover, reference=reference):
+            return angles, velocities, list(times)
+    return None
+
+
 class HermiteTrack(object):
     """点・速度・区間の時間から、コントローラと同じ 3 次エルミートで時刻の
     姿勢を引く (表示ツールの再生用)。先頭の点が時刻 ``t0``。"""

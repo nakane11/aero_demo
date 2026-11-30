@@ -442,6 +442,22 @@ PRESS_IN_BASE_SHIFT_MIN = nsp.PALM_SHIFT_MIN  # [m]
 # これを超えたら止まって直す (通常の流れ)。
 PRESS_IN_FOLD_MAX_POSITION = nsp.FOLD_MAX_POSITION  # [m]
 PRESS_IN_FOLD_MAX_ANGLE = nsp.FOLD_MAX_ANGLE  # [rad]
+# 止まらない押し込みで台車のずれが織り込める上限を超えたとき、腕を hover で
+# 止めずにこの時間 [秒] かけてゆっくり hover へ向かわせ、その間に台車の補正と
+# 手の検出し直しを済ませて押し込みへ続ける (11/30 実機 4 試行で確かめた)。
+SLOW_HOVER_TIME = 3.0
+# 台車の補正が終わった後、手の検出し直し・押し込みの解き直し (実機で 0.5〜1.0
+# 秒) の間に腕が hover に着かないよう残す時間 [秒] と、腕がもう hover に着いた
+# とみなす残り [秒]。
+SLOW_HOVER_REFINE_TIME = 1.2
+SLOW_HOVER_MIN_LEFT = 0.05
+# 検出した掌に台車を寄せるとき (_shift_base_to_palm)、寄せる移動の後に odom が
+# 止まるまでの見込み [秒] (腕が hover に着くのを、移動 + これ +
+# SLOW_HOVER_REFINE_TIME まで遅らせる)。
+SLOW_HOVER_SHIFT_SETTLE = 0.3
+# 押し込みが用意できたとき hover の到着の予定がこれ [秒] より先なら、行き過ぎ
+# ない範囲でこの時間で hover へ寄せる (ゆっくり向かい続けて待たない)。
+SLOW_HOVER_CATCHUP = 0.8
 # 押し込み後の姿勢から解き直した横並び移動の寄せ後の
 # 横の距離が、予備 (裏の計画・確保済みの解) よりこれ [m] を超えて遠ければ
 # 予備を使う。
@@ -4782,6 +4798,7 @@ class HandshakePipelineNode(object):
         fold = None
         press_done = None
         self._press_motion_end = None
+        self._slow_hover = None
         if no_stop is not None:
             press_done = self._run_no_stop_press(
                 no_stop, start_odom_coords, final_traj_point, ref_scan,
@@ -4789,11 +4806,14 @@ class HandshakePipelineNode(object):
                 hand_followed,
                 resolve_motion=motion)
             if press_done is None:
-                # 腕は hover で止めた。止まって台車を直す (通常の流れ)。
+                # 腕はゆっくり hover へ向かっている (経路が作れなければ hover で
+                # 止めた)。止まって台車を直す (通常の流れ)。
                 self._set_activity(STAGE_BASE_CORRECTION)
                 self._correct_base_residual(
                     start_odom_coords, final_traj_point, ref_scan=ref_scan,
                     exclude_centers=exclude_centers, palm_anchor=palm_anchor)
+                # 手の検出し直し・解き直しの間も腕が hover に着かないように。
+                self._extend_slow_hover(SLOW_HOVER_REFINE_TIME)
         elif (reach_boundary < len(display_waypoints)
                 and self.args.press_in_refine
                 and self.args.base_correction != 'none'
@@ -4820,7 +4840,9 @@ class HandshakePipelineNode(object):
 
         if fold is None and press_done is None:
             self._set_activity(STAGE_HOVER_SETTLE)
-            self._wait_joint_settle('hover', hover_wp, joint_names, robot_arm)
+            if self._slow_hover is None:
+                self._wait_joint_settle('hover', hover_wp, joint_names,
+                                        robot_arm)
             self._end_hand_follow()
             if head_to_hover or hand_followed:
                 self.ri.wait_interpolation(controller_type='head_controller')
@@ -4862,7 +4884,9 @@ class HandshakePipelineNode(object):
                     motion, press_waypoints[-1], joint_names)
             self._set_hand_tracking(False)
             self._set_activity(STAGE_PRESS_IN)
-            self._execute_waypoint_segment(press_waypoints, joint_names)
+            if not self._splice_press_after_slow_hover(press_waypoints,
+                                                       joint_names):
+                self._execute_waypoint_segment(press_waypoints, joint_names)
             self._press_motion_end = time.time()
             self._wait_joint_settle(
                 '押し込み終了', press_waypoints[-1], joint_names,
@@ -5448,6 +5472,11 @@ class HandshakePipelineNode(object):
         distance = record['distance']
         sec, = self._limited_time_list(
             None, [[shift[0], shift[1], 0.0]], [BASE_CORRECTION_MIN_TIME])
+        # ゆっくり hover へ向かっている腕が、台車を寄せて掌を検出し直す間に
+        # hover に着かないように (11/30 17:39 の試行で寄せと検出し直しに 1.7 秒
+        # かかり、腕が 0.5 秒止まった)。
+        self._extend_slow_hover(sec + SLOW_HOVER_SHIFT_SETTLE
+                                + SLOW_HOVER_REFINE_TIME)
         before = self._odom_pose(self.ri.odom)
         self._send_base_trajectory([[shift[0], shift[1], 0.0]], [sec],
                                    wait=True)
@@ -7045,17 +7074,21 @@ class HandshakePipelineNode(object):
                                           no_stop['t_hover'] - time.time()))
         return start_odom_coords, base_points[-1]
 
-    def _send_arm_splice(self, start_ros_time, avs, velocities, times):
+    def _send_arm_splice(self, start_ros_time, avs, velocities, times,
+                         skip_head=False):
         """腕のゴールを差し替える: ``start_ros_time`` までは今のゴールを続け、
         そこからの点 ``avs`` (real_robot の angle_vector の形) を、点の速度
         ``velocities`` と区間の時間 ``times`` (最初は差し替えの時刻から) で
         送る。コントローラが差し替えの時刻の古い軌道の状態から最初の点までを
-        つなぐ。"""
+        つなぐ。``skip_head`` なら首のコントローラには送らない。"""
         joint_list = self.real_robot.joint_list
         ri = self.ri
         cumulative = np.cumsum(times)
         for action, param in zip(ri.controller_table[ri.controller_type],
                                  ri.controller_param_table[ri.controller_type]):
+            if skip_head and self._action_name(action).lstrip('/').startswith(
+                    'head_controller'):
+                continue
             names = param['joint_names']
             indices = [joint_list.index(getattr(self.real_robot, name))
                        for name in names]
@@ -7069,6 +7102,104 @@ class HandshakePipelineNode(object):
                         velocities=[float(vel[i]) for i in indices],
                         time_from_start=rospy.Duration(float(t))))
             action.send_goal(goal)
+
+    def _extend_slow_hover(self, min_remaining):
+        """台車を止まって直す間にゆっくり hover へ向かっている腕が、今から
+        ``min_remaining`` 秒より前に hover に着くなら、着く時刻をそこまで遅らせる
+        (もう着いていれば何もしない)。"""
+        slow = getattr(self, '_slow_hover', None)
+        if slow is None:
+            return
+        t_s = time.time() + nsp.SPLICE_LEAD - slow['send_time']
+        remaining = slow['t_arrive'] - t_s
+        if remaining >= min_remaining:
+            return
+        if remaining <= SLOW_HOVER_MIN_LEFT:
+            log_debug('[execute][slow-hover] 台車の補正が終わる前に腕が hover に'
+                      '着きました ({:.2f}s 前)。'.format(-remaining))
+            return
+        reference = nsp.excursion(
+            slow['track'], t_s, slow['track'].end + 0.1,
+            slow['track'].state(t_s)[0], slow['hover_av'])
+        approach = nsp.slow_approach(slow['track'], t_s, slow['hover_av'],
+                                     min_remaining, slow['max_vel'],
+                                     reference=reference)
+        if approach is None:
+            log_debug('[execute][slow-hover] 腕が hover に着くのを行き過ぎずに'
+                      '遅らせる経路が作れないため、遅らせません。')
+            return
+        angles, vels, all_times = approach
+        self._send_arm_splice(slow['send_ros_time'] + rospy.Duration(t_s),
+                              angles, vels, all_times, skip_head=True)
+        slow.update(track=slow['track'].spliced(t_s, angles, vels, all_times),
+                    t_arrive=float(t_s + sum(all_times)),
+                    extended=slow['extended'] + 1)
+        log_debug('[execute][slow-hover] 腕が hover に着くのを {:.2f}s 遅らせ'
+                  'ました (残り {:.2f}s -> {:.2f}s)。'.format(
+                      float(t_s + sum(all_times)) - t_s - remaining,
+                      remaining, float(sum(all_times))))
+
+    def _splice_press_after_slow_hover(self, press_waypoints, joint_names):
+        """台車を止まって直す間にゆっくり hover へ向かっている腕のゴールを、
+        hover に着く時刻から押し込み ``press_waypoints`` (先頭が hover) へ続ける
+        ゴールに差し替え、台車の押し込みもその時刻から送って終わりまで待つ。
+        腕がもう hover に着いていれば何もせず False (通常どおり送る)。"""
+        slow = getattr(self, '_slow_hover', None)
+        self._slow_hover = None
+        if slow is None or len(press_waypoints) < 2:
+            return False
+        send_time = slow['send_time']
+        t_s = time.time() + nsp.SPLICE_LEAD - send_time
+        record = dict(event='slow_hover_press',
+                      since_hold=float(time.time() - slow['start']),
+                      extended=slow['extended'])
+        if slow['t_arrive'] - t_s <= SLOW_HOVER_MIN_LEFT:
+            record.update(spliced=False,
+                          stopped=float(t_s - slow['t_arrive']))
+            self._log_debug(record)
+            print('[execute][slow-hover] 腕は {:.2f}s 前に hover に着いていた'
+                  'ため、hover から押し込みます。'.format(
+                      max(0.0, t_s - slow['t_arrive'])))
+            return False
+        avs = [self._waypoint_angle_vector(wp, joint_names)
+               for wp in press_waypoints]
+        base_points = execution_timing.base_trajectory_points(press_waypoints)
+        press_times = self._limited_time_list(
+            avs[1:], base_points[1:], [MIN_SEGMENT_TIME] * (len(avs) - 1),
+            start_av=avs[0])
+        plan = nsp.slow_hover_press_splice(
+            slow['track'], t_s, slow['t_arrive'], avs, press_times,
+            slow['max_vel'], catchup=SLOW_HOVER_CATCHUP)
+        angles, vels, all_times, ratio, via_hover = plan
+        self._send_arm_splice(slow['send_ros_time'] + rospy.Duration(t_s),
+                              angles, vels, all_times)
+        if via_hover:
+            press_start = send_time + t_s + all_times[0]
+            base_points = base_points[1:]
+            base_times = list(all_times[1:])
+        else:
+            # hover を飛ばして押し込みの次の点へ直接つないだ: 台車は今から。
+            press_start = send_time + t_s
+            base_points = base_points[1:]
+            base_times = list(all_times)
+        record.update(spliced=True, via_hover=via_hover,
+                      hover_in=float(press_start - time.time()),
+                      bridge_ratio=float(ratio))
+        self._log_debug(record)
+        print('[execute][slow-hover] 腕を止めずに、{:.2f}s 後から押し込みへ'
+              '続けます ({}、止まって直すと決めてから {:.2f}s)。'.format(
+                  press_start - time.time(),
+                  'hover を通る' if via_hover
+                  else 'hover を通らず押し込みの次の点へ直接つなぐ',
+                  record['since_hold']))
+        wait = press_start - time.time()
+        if wait > 0:
+            rospy.sleep(wait)
+        self._send_base_trajectory(base_points, base_times, wait=False)
+        self._wait_body_interpolation()
+        self._log_controller_states()
+        self.ri.move_base_trajectory_action.wait_for_result()
+        return True
 
     def _run_no_stop_press(self, no_stop, start_odom_coords, final_traj_point,
                            ref_scan, exclude_centers, palm_anchor,
@@ -7175,17 +7306,51 @@ class HandshakePipelineNode(object):
         splice_info = {}
 
         if not fold['ok']:
-            # 織り込めない大きなずれ: 腕を hover で止めて止まって直す (通常の流れ)。
+            # 織り込めない大きなずれ: 台車を止まって直す (通常の流れ)。腕は
+            # 止めずに SLOW_HOVER_TIME 秒かけてゆっくり hover へ向かわせ、
+            # 押し込みへ続ける (_splice_press_after_slow_hover)。そうする経路が
+            # 作れなければ hover で止める。
             t_s = time.time() + nsp.SPLICE_LEAD - send_time
+            t_arrive = no_stop['t_hover'] - send_time
             angles, vels, all_times, _ = nsp.splice_in_dwell(
-                old_track, t_s, no_stop['t_hover'] - send_time, hover_av, [],
-                [], max_vel)
+                old_track, t_s, t_arrive, hover_av, [], [], max_vel)
             vels = np.zeros_like(np.asarray(vels))
+            slow = None
+            if t_s + SLOW_HOVER_TIME > t_arrive:
+                # hover で止める動きより行き過ぎ・後戻りが大きくならないこと。
+                hold_track = old_track.spliced(t_s, angles, vels, all_times)
+                reference = nsp.excursion(
+                    hold_track, t_s, hold_track.end + 0.1,
+                    old_track.state(t_s)[0], hover_av)
+                slow = nsp.slow_approach(old_track, t_s, hover_av,
+                                         SLOW_HOVER_TIME, max_vel,
+                                         reference=reference)
+                if slow is None:
+                    log_debug('[execute][slow-hover] 腕を行き過ぎずにゆっくり '
+                              'hover へ向かわせる経路が作れないため、hover で'
+                              '止めます。')
+            if slow is not None:
+                angles, vels, all_times = slow
             self._send_arm_splice(
                 no_stop['send_ros_time'] + rospy.Duration(t_s), angles, vels,
-                all_times)
-            self._log_debug(dict(event='no_stop_press', spliced='hold',
-                                 residual=[float(v) for v in fold['residual']]))
+                all_times, skip_head=slow is not None)
+            if slow is not None:
+                # ゆっくりにするのは腕・腰・脚だけ。首はふだんの速さで hover の
+                # 向きへ (首の到着を待ってから手を検出し直すので、首までゆっくり
+                # にすると検出が遅れ、その間に腕が hover に着いてしまう)。
+                self._send_head_to_waypoint(hover_wp, joint_names)
+                self._slow_hover = dict(
+                    track=old_track.spliced(t_s, angles, vels, all_times),
+                    send_time=send_time,
+                    send_ros_time=no_stop['send_ros_time'],
+                    t_arrive=float(t_s + sum(all_times)), max_vel=max_vel,
+                    hover_av=hover_av, start=time.time(), extended=0)
+            self._log_debug(dict(
+                event='no_stop_press',
+                spliced='slow' if slow is not None else 'hold',
+                residual=[float(v) for v in fold['residual']],
+                hover_in=float(t_s + sum(all_times) + send_time
+                               - time.time())))
             return None
 
         refined = None
