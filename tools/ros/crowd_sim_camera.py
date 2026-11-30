@@ -77,6 +77,116 @@ DECALS = [
 ]
 
 
+# /scan (--scan): 実機 (17:12 の bag) と同じ形。
+LASER_FRAME = 'wheels_base_laser_link'
+BASE_FROM_LASER = (0.29, 0.0, 0.1324)
+SCAN_ANGLE_MIN = -2.0071287155151367
+SCAN_ANGLE_INCREMENT = 0.004363323096185923
+SCAN_N = 921
+SCAN_RANGE_MAX = 30.0
+SCAN_RATE = 40.0
+LEG_RADIUS = 0.06
+LEG_SEPARATION = 0.2
+
+
+def _scan_segments():
+    """レーザーの高さの壁・箱の辺 (合成の odom 系) ``(M, 2, 2)``."""
+    x0, x1 = ROOM['x']
+    y0, y1 = ROOM['y']
+    corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    segs = [(corners[i], corners[(i + 1) % 4]) for i in range(4)]
+    z = BASE_FROM_LASER[2]
+    for lo, hi, _ in BOXES:
+        if not lo[2] <= z <= hi[2]:
+            continue
+        c = [(lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1])]
+        segs += [(c[i], c[(i + 1) % 4]) for i in range(4)]
+    return np.asarray(segs, dtype=np.float64)
+
+
+def raycast_scan(origin, yaw, segments, legs, noise, rng):
+    """2D の光線を壁・箱の辺と脚の円に当てた距離 (SCAN_N 本)."""
+    angles = yaw + SCAN_ANGLE_MIN + SCAN_ANGLE_INCREMENT * np.arange(SCAN_N)
+    d = np.column_stack([np.cos(angles), np.sin(angles)])  # (N, 2)
+    best = np.full(SCAN_N, np.inf)
+    a = segments[:, 0] - origin    # (M, 2)
+    e = segments[:, 1] - segments[:, 0]
+    # origin + t d = s0 + u e  を解く (2x2)。
+    den = d[:, None, 0] * (-e[None, :, 1]) - d[:, None, 1] * (-e[None, :, 0])
+    with np.errstate(divide='ignore', invalid='ignore'):
+        t = (a[None, :, 0] * (-e[None, :, 1]) - a[None, :, 1] * (-e[None, :, 0])) / den
+        u = (d[:, None, 0] * a[None, :, 1] - d[:, None, 1] * a[None, :, 0]) / den
+    hit = (np.abs(den) > 1e-12) & (t > 0) & (u >= 0) & (u <= 1)
+    t = np.where(hit, t, np.inf)
+    best = np.minimum(best, t.min(axis=1))
+    for c in legs:
+        rel = c - origin
+        b = d @ rel
+        h2 = rel @ rel - b ** 2
+        ok = (b > 0) & (h2 <= LEG_RADIUS ** 2)
+        r = b - np.sqrt(np.maximum(LEG_RADIUS ** 2 - h2, 0.0))
+        best = np.where(ok & (r > 0.05) & (r < best), r, best)
+    best = best + rng.normal(0.0, noise, SCAN_N)
+    best[~np.isfinite(best)] = SCAN_RANGE_MAX + 1.0
+    return best
+
+
+def _compose(a, b):
+    c, s = math.cos(a[2]), math.sin(a[2])
+    return (a[0] + c * b[0] - s * b[1], a[1] + s * b[0] + c * b[1],
+            math.atan2(math.sin(a[2] + b[2]), math.cos(a[2] + b[2])))
+
+
+def _relative(a, b):
+    c, s = math.cos(a[2]), math.sin(a[2])
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    dyaw = b[2] - a[2]
+    return (c * dx + s * dy, -s * dx + c * dy,
+            math.atan2(math.sin(dyaw), math.cos(dyaw)))
+
+
+class Walkers(object):
+    """スキャンにだけ出る歩く人 (人だかりの脚の代わり)."""
+
+    def __init__(self, n, rng, speed=(0.3, 0.8)):
+        x0, x1 = ROOM['x']
+        y0, y1 = ROOM['y']
+        self.rng = rng
+        self.pos = np.column_stack([rng.uniform(x0 + 0.5, x1 - 0.5, n),
+                                    rng.uniform(y0 + 0.5, y1 - 0.5, n)])
+        sp = rng.uniform(speed[0], speed[1], n)
+        ang = rng.uniform(-math.pi, math.pi, n)
+        self.vel = np.column_stack([sp * np.cos(ang), sp * np.sin(ang)])
+        self.phase = rng.uniform(0, 2 * math.pi, n)
+
+    def step(self, dt, robot_xy):
+        if not len(self.pos):
+            return
+        self.pos += self.vel * dt
+        for k, (lo, hi) in enumerate((ROOM['x'], ROOM['y'])):
+            out = (self.pos[:, k] < lo + 0.3) | (self.pos[:, k] > hi - 0.3)
+            self.vel[out, k] = -self.vel[out, k]
+            self.pos[:, k] = np.clip(self.pos[:, k], lo + 0.3, hi - 0.3)
+        # ロボットの 0.7 m 以内に入ったら離れる向きへ。
+        rel = self.pos - np.asarray(robot_xy)
+        dist = np.linalg.norm(rel, axis=1)
+        near = dist < 0.7
+        if near.any():
+            sp = np.linalg.norm(self.vel[near], axis=1)
+            self.vel[near] = rel[near] / np.maximum(dist[near], 1e-6)[:, None] \
+                * sp[:, None]
+
+    def legs(self, t):
+        out = []
+        for p, v, ph in zip(self.pos, self.vel, self.phase):
+            h = math.atan2(v[1], v[0])
+            side = 0.5 * LEG_SEPARATION * np.array([-math.sin(h), math.cos(h)])
+            stride = 0.15 * math.sin(6.0 * t + ph) * np.array(
+                [math.cos(h), math.sin(h)])
+            out += [p + side + stride, p - side - stride]
+        return out
+
+
 def _noise(seed, size=256):
     rng = np.random.default_rng(seed)
     n = rng.normal(0.0, 1.0, (size, size)).astype(np.float32)
@@ -324,6 +434,10 @@ class SimCamera(object):
         self.lock = threading.Lock()
         self.joint_positions = {}
         self.base = (0.0, 0.0, 0.0)
+        # 本当の台車の姿勢 (odom の増分にスリップを掛けて積む)。カメラ画像と
+        # /scan はこちらから描き、TF の odom -> base_link は odom のまま出す。
+        self.true_base = (0.0, 0.0, 0.0)
+        self.prev_odom = None
         self.state = None
         self.armed_wall = None
         self.events = []
@@ -364,6 +478,79 @@ class SimCamera(object):
         if self.det_log is not None:
             rospy.Subscriber('/run_camera_pipeline_test/detections', String,
                              self._on_detection, queue_size=50)
+        self.scan_thread = None
+        if args.scan:
+            from sensor_msgs.msg import LaserScan
+            self.LaserScan = LaserScan
+            self.scan_pub = rospy.Publisher('/scan', LaserScan, queue_size=5)
+            self.static_tf = tf2_ros.StaticTransformBroadcaster()
+            self.static_tf.sendTransform(_transform_msg(
+                'base_link', LASER_FRAME, _matrix(BASE_FROM_LASER, np.eye(3)),
+                rospy.Time(0)))
+            rng = np.random.default_rng(args.scan_seed)
+            self.scan_rng = rng
+            self.segments = _scan_segments()
+            self.walkers = Walkers(args.scan_walkers, rng)
+            self.truth = (open(args.log.rsplit('.', 1)[0] + '_truth.jsonl', 'w')
+                          if args.log else None)
+            self.scan_thread = threading.Thread(target=self._scan_loop,
+                                                daemon=True)
+            self.scan_thread.start()
+            print('[sim] /scan を出します (歩く人 {} 人、スリップ 並進 {:+.0%}・'
+                  '回転 {:+.0%}、時刻の先行 {:.3f} 秒)'.format(
+                      args.scan_walkers, args.slip_xy, args.slip_yaw,
+                      args.scan_stamp_lead), flush=True)
+
+    def _scene_legs(self):
+        """場面の人 (カメラに映る人) の脚: 置き場所の左右 0.1 m."""
+        legs = []
+        for person in self.people:
+            place = person.clips[0][3].place
+            h = math.atan2(-place[1], -place[0])  # 原点を向く
+            side = 0.5 * LEG_SEPARATION * np.array([-math.sin(h), math.cos(h)])
+            legs += [place[:2] + side, place[:2] - side]
+        return legs
+
+    def _scan_loop(self):
+        rospy = self.rospy
+        period = 1.0 / SCAN_RATE
+        scene_legs = self._scene_legs()
+        last = time.time()
+        while not rospy.is_shutdown() and not self.closed:
+            t0 = time.time()
+            with self.lock:
+                odom = self.base
+                true = self.true_base
+            self.walkers.step(t0 - last, true[:2])
+            last = t0
+            stamp = rospy.Time.from_sec(t0)
+            c, s = math.cos(odom[2]), math.sin(odom[2])
+            self.tf_pub.sendTransform([_transform_msg(
+                'odom', 'base_link', _matrix(
+                    [odom[0], odom[1], 0.0],
+                    [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]), stamp)])
+            laser = _compose(true, (BASE_FROM_LASER[0], BASE_FROM_LASER[1], 0.0))
+            legs = scene_legs + self.walkers.legs(self.scene_t(t0))
+            ranges = raycast_scan(np.array(laser[:2]), laser[2], self.segments,
+                                  legs, self.args.scan_noise, self.scan_rng)
+            msg = self.LaserScan()
+            # 実機ではスキャンの時刻が届いた時点の odom の TF より先にある。
+            msg.header.stamp = rospy.Time.from_sec(t0 + self.args.scan_stamp_lead)
+            msg.header.frame_id = LASER_FRAME
+            msg.angle_min = SCAN_ANGLE_MIN
+            msg.angle_max = SCAN_ANGLE_MIN + SCAN_ANGLE_INCREMENT * (SCAN_N - 1)
+            msg.angle_increment = SCAN_ANGLE_INCREMENT
+            msg.time_increment = 0.0
+            msg.scan_time = period
+            msg.range_min = 0.02
+            msg.range_max = SCAN_RANGE_MAX
+            msg.ranges = ranges.astype(np.float32).tolist()
+            self.scan_pub.publish(msg)
+            if self.truth is not None:
+                self.truth.write(json.dumps(dict(
+                    wall=t0, stamp=t0 + self.args.scan_stamp_lead,
+                    odom=list(odom), true=list(true))) + '\n')
+            time.sleep(max(0.0, period - (time.time() - t0)))
 
     def _on_detection(self, msg):
         try:
@@ -401,9 +588,18 @@ class SimCamera(object):
     def _on_odom(self, msg):
         q = msg.pose.pose.orientation
         yaw = 2.0 * math.atan2(q.z, q.w)
+        odom = (msg.pose.pose.position.x, msg.pose.pose.position.y, yaw)
         with self.lock:
-            self.base = (msg.pose.pose.position.x, msg.pose.pose.position.y,
-                         yaw)
+            if self.prev_odom is not None:
+                inc = _relative(self.prev_odom, odom)
+                k = 1.0 + self.args.slip_xy
+                inc = (inc[0] * k, inc[1] * k,
+                       inc[2] * (1.0 + self.args.slip_yaw))
+                self.true_base = _compose(self.true_base, inc)
+            else:
+                self.true_base = odom
+            self.prev_odom = odom
+            self.base = odom
 
     def _on_status(self, msg):
         try:
@@ -428,6 +624,7 @@ class SimCamera(object):
         with self.lock:
             q = dict(self.joint_positions)
             bx, by, byaw = self.base
+            tx, ty, tyaw = self.true_base
         for name, value in q.items():
             joint = self.joints.get(name)
             if joint is not None:
@@ -439,26 +636,33 @@ class SimCamera(object):
         c, s = math.cos(byaw), math.sin(byaw)
         odom_from_base = _matrix([bx, by, 0.0],
                                  [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
-        return (odom_from_base, base_from_head, base_from_hand,
-                q.get('neck_y_joint', 0.0), q.get('neck_p_joint', 0.0))
+        c, s = math.cos(tyaw), math.sin(tyaw)
+        world_from_base = _matrix([tx, ty, 0.0],
+                                  [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+        return (odom_from_base, world_from_base, base_from_head,
+                base_from_hand, q.get('neck_y_joint', 0.0),
+                q.get('neck_p_joint', 0.0))
 
     # --- 1 枚 ---
     def step(self):
         rospy = self.rospy
         now = time.time()
         stamp = rospy.Time.from_sec(now)
-        odom_from_base, base_from_head, base_from_hand, neck_y, neck_p = \
-            self._poses()
+        (odom_from_base, world_from_base, base_from_head, base_from_hand,
+         neck_y, neck_p) = self._poses()
         transforms = [
-            _transform_msg('odom', 'base_link', odom_from_base, stamp),
             _transform_msg('base_link', 'head_link', base_from_head, stamp),
             _transform_msg('head_link', OPTICAL_FRAME, HEAD_FROM_OPTICAL,
                            stamp)]
+        if not self.args.scan:  # --scan では /scan と同じ所で出す
+            transforms.append(
+                _transform_msg('odom', 'base_link', odom_from_base, stamp))
         if base_from_hand is not None:
             transforms.append(_transform_msg('base_link', 'r_eef_grasp_link',
                                              base_from_hand, stamp))
         self.tf_pub.sendTransform(transforms)
-        world_from_cam = odom_from_base.dot(base_from_head).dot(
+        # 部屋・人は本当の台車の姿勢から見る (スリップが無ければ odom と同じ)。
+        world_from_cam = world_from_base.dot(base_from_head).dot(
             HEAD_FROM_OPTICAL)
         t_scene = self.scene_t(now)
         bg_color, bg_depth = self.room.render(world_from_cam)
@@ -483,7 +687,8 @@ class SimCamera(object):
         if self.log is not None:
             self.log.write(json.dumps(dict(
                 wall=now, scene_t=t_scene, neck_y=neck_y, neck_p=neck_p,
-                base=list(self.base), state=self.state)) + '\n')
+                base=list(self.base), true_base=list(self.true_base),
+                state=self.state)) + '\n')
         # 終わる合図で close() した後に開き直すと、1 枚だけで上書きしてしまう。
         if self.args.video and not self.closed:
             self._write_video(color, depth_mm, t_scene, neck_y)
@@ -581,6 +786,11 @@ class SimCamera(object):
         if self.det_log is not None:
             self.det_log.close()
             self.det_log = None
+        if self.scan_thread is not None:
+            self.scan_thread.join(timeout=1.0)
+            if self.truth is not None:
+                self.truth.close()
+                self.truth = None
 
 
 def render_still(args):
@@ -634,6 +844,22 @@ def main():
     parser.add_argument('--log', default=None)
     parser.add_argument('--still', default=None,
                         help='首ヨー ±60°・0° の静止画をこのファイルに描いて終わる。')
+    parser.add_argument('--scan', action='store_true',
+                        help='/scan (実機と同じ形、40 Hz) と odom -> base_link・'
+                             'base_link -> レーザーの TF を出し、本当の台車の姿勢を '
+                             '<log>_truth.jsonl に書く。')
+    parser.add_argument('--slip-xy', type=float, default=0.0,
+                        help='本当の台車の並進 = odom の増分 x (1 + この値)。')
+    parser.add_argument('--slip-yaw', type=float, default=0.0,
+                        help='本当の台車の回転 = odom の増分 x (1 + この値)。')
+    parser.add_argument('--scan-walkers', type=int, default=0,
+                        help='スキャンにだけ出る歩く人の数。')
+    parser.add_argument('--scan-noise', type=float, default=0.01,
+                        help='スキャンの距離の雑音の標準偏差 [m]。')
+    parser.add_argument('--scan-stamp-lead', type=float, default=0.0,
+                        help='スキャンの時刻を odom の TF よりこの秒数先にする '
+                             '(実機は約 0.03)。')
+    parser.add_argument('--scan-seed', type=int, default=0)
     args, _ = parser.parse_known_args()
     if args.still:
         render_still(args)

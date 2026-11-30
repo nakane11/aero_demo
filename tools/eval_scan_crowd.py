@@ -9,6 +9,8 @@
 スリップ相当のずれを足し、次を比べる。
 
 - ``base``: 今の照合 (``icp_2d``)。
+- ``multi``: 初期値を向き ±6・±12°、位置 ±0.1 m ずらして照合し、対応点が
+  最も多い結果を選ぶ (``multi_start_icp``、25 回)。
 - ``oracle``: 人の位置 (両方の時刻) を全部知っていて、その周りを除く
   (``exclude_centers``、カメラで全員が見えたときの上限の目安)。
 
@@ -24,6 +26,7 @@
 import argparse
 import json
 import math
+import time
 
 import numpy as np
 import rosbag
@@ -108,6 +111,24 @@ def people_legs(centers, headings):
     return np.array(legs).reshape(-1, 2)
 
 
+MULTI_YAW_DEG = (0.0, -6.0, 6.0, -12.0, 12.0)
+MULTI_XY = ((0.0, 0.0), (0.1, 0.0), (-0.1, 0.0), (0.0, 0.1), (0.0, -0.1))
+
+
+def multi_start_icp(ref_pts, cur_pts, init, yaw_deg=MULTI_YAW_DEG,
+                    xy=MULTI_XY):
+    """初期値をずらして照合し、対応点が最も多い (同じなら残差が小さい) 結果."""
+    best = None
+    for dyaw in yaw_deg:
+        for dx, dy in xy:
+            start = sm.compose(init, np.array([dx, dy, math.radians(dyaw)]))
+            m = sm.icp_2d(ref_pts, cur_pts, start)
+            key = (m['n_inliers'], -m['rms'])
+            if best is None or key > best[0]:
+                best = (key, m)
+    return best[1]
+
+
 def evaluate(ref_scan, cur_scan, gt, n_people, moving_ratio, rng, slip):
     # 人の位置 (基準のレーザー座標系、0.6〜4 m)。
     r = rng.uniform(0.6, 4.0, n_people)
@@ -129,18 +150,23 @@ def evaluate(ref_scan, cur_scan, gt, n_people, moving_ratio, rng, slip):
     cur_pts = to_points(cur_scan, cur_ranges)
     init = sm.compose(gt, slip)
     results = {}
-    for name, kw in (
-            ('base', {}),
-            ('oracle', dict(exclude_centers=np.vstack([centers, moved]),
-                            exclude_radius=0.5))):
-        m = sm.icp_2d(ref_pts, cur_pts, init, **kw)
+    methods = (
+        ('base', lambda: sm.icp_2d(ref_pts, cur_pts, init)),
+        ('multi', lambda: multi_start_icp(ref_pts, cur_pts, init)),
+        ('oracle', lambda: sm.icp_2d(
+            ref_pts, cur_pts, init,
+            exclude_centers=np.vstack([centers, moved]), exclude_radius=0.5)))
+    for name, run in methods:
+        t0 = time.perf_counter()
+        m = run()
+        elapsed = time.perf_counter() - t0
         err = sm.relative(gt, np.asarray(m['pose']))
         ok = (m['inlier_ratio'] >= MIN_INLIER_RATIO
               and m['n_inliers'] >= MIN_INLIERS and m['rms'] <= MAX_RMS)
         results[name] = dict(
             trans=float(math.hypot(err[0], err[1])),
             yaw=float(abs(math.degrees(err[2]))), ok=bool(ok),
-            ratio=m['inlier_ratio'], rms=m['rms'])
+            ratio=m['inlier_ratio'], rms=m['rms'], time=elapsed)
     return results
 
 
@@ -192,26 +218,31 @@ def main():
             rows.append(evaluate(ref, cur, gt, n, args.moving_ratio, rng,
                                  slip))
         summary[n] = {}
-        for name in ('base', 'oracle'):
+        for name in ('base', 'multi', 'oracle'):
             tr = np.array([r[name]['trans'] for r in rows])
             yw = np.array([r[name]['yaw'] for r in rows])
             ok = np.array([r[name]['ok'] for r in rows])
             ratio = np.array([r[name]['ratio'] for r in rows])
-            good = (tr < 0.03) & (yw < 1.0)
+            times = np.array([r[name]['time'] for r in rows])
+            # 正解はつないだ照合なので数 cm の誤差を含む。大きく外れた
+            # (10 cm か 3° を超えた) 割合で比べる。
+            bad = (tr > 0.10) | (yw > 3.0)
             summary[n][name] = dict(
                 trans_median=float(np.median(tr)),
                 trans_p90=float(np.percentile(tr, 90)),
                 yaw_p90=float(np.percentile(yw, 90)),
-                good=float(good.mean()), ok=float(ok.mean()),
-                ok_but_bad=float((ok & ~good).mean()),
-                ratio_median=float(np.median(ratio)))
+                bad=float(bad.mean()), ok=float(ok.mean()),
+                ok_but_bad=float((ok & bad).mean()),
+                ratio_median=float(np.median(ratio)),
+                time_median=float(np.median(times)),
+                time_max=float(times.max()))
             s = summary[n][name]
-            print('人 {:2d} {:7s} 誤差 中央値 {:5.1f}mm p90 {:6.1f}mm 向き p90 {:5.2f}° '
-                  '正確 (3cm・1° 以内) {:4.0%} 品質OK {:4.0%} OKなのに不正確 {:4.0%} '
-                  '対応率 {:.2f}'.format(
+            print('人 {:2d} {:6s} 誤差 中央値 {:5.1f}mm p90 {:6.1f}mm 向き p90 {:5.2f}° '
+                  '大きく外れ {:4.0%} (うち品質OK {:4.0%}) 品質OK {:4.0%} '
+                  '時間 {:4.0f}ms (最大 {:4.0f}ms)'.format(
                       n, name, 1e3 * s['trans_median'], 1e3 * s['trans_p90'],
-                      s['yaw_p90'], s['good'], s['ok'], s['ok_but_bad'],
-                      s['ratio_median']))
+                      s['yaw_p90'], s['bad'], s['ok_but_bad'], s['ok'],
+                      1e3 * s['time_median'], 1e3 * s['time_max']))
     if args.out:
         with open(args.out, 'w') as f:
             json.dump(summary, f, indent=1)
