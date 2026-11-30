@@ -2884,9 +2884,10 @@ def _solve_press_in(robot, robot_arm, palm, target_rot,
     ``limit_legs``: 各点の IK の前に脚を直前の姿勢から腰が高くなる側へ動けないよう狭める。
     ``fix_legs``: 脚を IK で動かさない。``leg_range`` [rad]: 足首・膝を今の角度から両側にこの幅まで。
     ``skip_unreachable``: 先頭の点が可動域で届かないとき、届く点から始める (最終目標より手前のみ)。
-    ``posture_goal`` (``fix_legs`` のときだけ): 押し込み後の姿勢 ``{関節名: 角度}`` (計画の押し込み後)。関節を
-    hover からこの姿勢へ区間に沿って補間して各点の IK の初期値にし、途中の点は脚も IK で動かし、押し込み後は
-    この姿勢の脚に固定して解く。
+    ``posture_goal`` (``fix_legs`` のときだけ): 押し込み後の姿勢 ``{関節名: 角度}`` (計画の押し込み後)。押し込み
+    後はこの姿勢を初期値に脚を固定して解く。途中の点は、直前の点の解から hover → 押し込み後 (``PRESS_IN_PATH_FINAL_FIRST``
+    なら先に解いた押し込み後) の補間の進みだけ寄せた姿勢を初期値に、脚を固定して解けなければ脚も動かして解く。
+    手先目標は ``PRESS_IN_PATH_BLEND_FROM_HOVER`` なら hover の手先から押し込みの曲線へ寄せる。
     """
     if not fix_legs:
         posture_goal = None
@@ -2927,6 +2928,32 @@ LAST_PRESS_IN_PARTIAL = None
 # (pick_verified_candidate の partial_press_max_remaining の既定)。
 PARTIAL_PRESS_MAX_REMAINING = 0.08
 
+# ``posture_goal`` で解く押し込み (hover での解き直し) で、押し込み後の姿勢を先に解き、途中の点を hover と
+# その姿勢の間の補間 (直前の点の解から寄せる) を初期値に、脚を補間の角度に固定して解くか (解けなければ脚も
+# 動かす)。途中の点の脚を IK に任せると、最初の点で脚・腰が大きく動き、押し込み後で posture_goal の脚へ
+# 戻る (11/30 試行1 で腰・膝が往復した)。押し込み後が解けなければ従来の順に解く。
+PRESS_IN_PATH_FINAL_FIRST = True
+# ``posture_goal`` で解く押し込みの途中の点の手先目標を、hover の手先から始め、進み u とともに検出し直した掌の
+# 押し込みの曲線へ寄せるか (hover の手先とのずれを (1 - u) 倍で足し、向きも hover の向きから寄せる)。
+# 検出し直した掌の曲線の先頭は hover から数 cm 離れ、前へ傾かないと届かず押し込み後で戻る。
+PRESS_IN_PATH_BLEND_FROM_HOVER = True
+# PRESS_IN_PATH_FINAL_FIRST で解く途中の点で、直前の点からの関節の変化 (首を除く最大) がこれ [度] を超えたら、
+# 別の初期値からも解いて変化の最も小さい解を採る (11/27 16:24 の試行で腰が 1 点だけ別の曲げ方へ移り、押し込み後で
+# 戻った)。
+PRESS_IN_PATH_MAX_STEP_DEG = 8.0
+
+
+def _blend_rotation(rot_a, rot_b, fraction):
+    """回転行列 ``rot_a`` から ``rot_b`` へ ``fraction`` だけ寄せた回転 (重み付き和の最も近い回転)。"""
+    mixed = ((1.0 - fraction) * np.asarray(rot_a, dtype=np.float64)
+             + fraction * np.asarray(rot_b, dtype=np.float64))
+    u, _, vt = np.linalg.svd(mixed)
+    rot = u @ vt
+    if np.linalg.det(rot) < 0.0:
+        u[:, -1] *= -1.0
+        rot = u @ vt
+    return rot
+
 # 押し込みが解けなかった段 (``_solve_press_in_path`` の最後の失敗) と、候補選び (``pick_verified_candidate``)
 # で押し込みに落ちた候補の段ごとの数。ログにだけ使い、結果は変えない。
 PRESS_IN_FAIL = {'stage': None}
@@ -2960,18 +2987,27 @@ def _solve_press_in_path(robot, robot_arm, palm, target_rot, stop, thre,
             if joint.name in posture_goal:
                 goal_angle_vector[i] = posture_goal[joint.name]
 
+    # 直前に解けた点の姿勢と進み u (初めは hover)。
+    seed = dict(angle_vector=initial_angle_vector.copy(), u=0.0)
+
     def move_posture(u):
-        # 各点の IK の初期値を hover → posture_goal の関節の補間にする。押し込み後 (u = 1) は
-        # 脚をこの角度のまま固定して解く。
+        # 各点の IK の初期値を、直前に解けた点の姿勢から hover → posture_goal の補間の進みの差だけ
+        # posture_goal へ寄せた姿勢にする。毎回補間の姿勢から解き直すと、脚・腰が点ごとに別の解へ
+        # 飛んで行ったり来たりする。押し込み後 (u = 1) は posture_goal から脚を固定して解く。
         if posture_goal is None:
             return
-        robot.angle_vector(initial_angle_vector
-                           + (goal_angle_vector - initial_angle_vector) * u)
+        if u >= 1.0:
+            robot.angle_vector(goal_angle_vector.copy())
+        else:
+            robot.angle_vector(seed['angle_vector'] + (
+                goal_angle_vector - initial_angle_vector) * (u - seed['u']))
         sync_leg_mimics(robot)
     whole_body = getattr(robot, '{}arm_whole_body'.format(robot_arm))
     # posture_goal があるときは、途中の点の脚は IK で動かす (脚を補間の角度に縛ると、腰の高さが合わず途中の点で
-    # 届かないことがある)。押し込み後だけ脚を固定する。
+    # 届かないことがある)。押し込み後だけ脚を固定する。PRESS_IN_PATH_FINAL_FIRST で押し込み後が先に解けたときは、
+    # 途中の点もまず脚を補間の角度に固定して (upper_links) 解く。
     body_links = _body_link_list(whole_body, fix_legs and posture_goal is None)
+    upper_links = _body_link_list(whole_body, True)
     move_target = getattr(robot, '{}arm_end_coords'.format(robot_arm))
     final_position = press_in_final_position(palm, target_rot)
     last_hand = [np.asarray(move_target.worldpos(), dtype=np.float64).copy()]
@@ -3000,20 +3036,108 @@ def _solve_press_in_path(robot, robot_arm, palm, target_rot, stop, thre,
                  + press_in_base_shift(palm, target_rot, u)).tolist(),
             rot=initial_coords.worldrot()))
 
+    def solve_final():
+        move_base(1.0)
+        move_posture(1.0)
+        # 押し込み後の確かめ (手先・視線の IK) がリンクの座標の丸めの履歴によらないように。
+        refresh_link_coords(robot)
+        return solve_post_process(
+            robot, robot_arm, palm, target_rot, stop=stop, thre=thre,
+            rthre=rthre, gaze_ik_stop=gaze_ik_stop,
+            gaze_ik_rthre=gaze_ik_rthre, gaze=gaze,
+            arm_only_fallback=arm_only_fallback, fix_legs=fix_legs)
+
+    def press_target(u):
+        position = press_in_target_position(palm, target_rot, u)
+        if hover_hand is None:
+            return Coordinates(pos=position.tolist(), rot=target_rot)
+        return Coordinates(
+            pos=(position + hover_hand[0] * (1.0 - u)).tolist(),
+            rot=_blend_rotation(hover_hand[1], target_rot, u))
+
+    # hover の手先と検出し直した掌の曲線の先頭とのずれ・hover の手先の向き (PRESS_IN_PATH_BLEND_FROM_HOVER)。
+    hover_hand = None
+    if posture_goal is not None and PRESS_IN_PATH_BLEND_FROM_HOVER:
+        hover_hand = (np.asarray(move_target.worldpos(), dtype=np.float64)
+                      - press_in_target_position(palm, target_rot, 0.0),
+                      np.asarray(move_target.worldrot(), dtype=np.float64).copy())
+
+    # 押し込み後を先に解く (PRESS_IN_PATH_FINAL_FIRST)。解けたら途中の点はその姿勢へ向けて補間する。
+    final_first = None
+    if posture_goal is not None and PRESS_IN_PATH_FINAL_FIRST:
+        final_post = solve_final()
+        if final_post is not None:
+            final_first = (final_post, robot.copy_worldcoords(),
+                           robot.angle_vector().copy())
+            goal_angle_vector = final_first[2].copy()
+        robot.newcoords(initial_coords)
+        robot.angle_vector(initial_angle_vector)
+        sync_leg_mimics(robot)
+
+    head_joints = {link.joint for link in robot.head.link_list}
+    body_mask = np.array([joint not in head_joints
+                          for joint in robot.joint_list])
+
+    def step_deg(angle_vector):
+        # 直前の点 (初めは hover) からの関節の変化の最大 [度] (首は後で補間するので除く)。
+        return math.degrees(float(np.max(np.abs(
+            (angle_vector - seed['angle_vector'])[body_mask]))))
+
+    def hand_error():
+        return float(np.linalg.norm(
+            move_target.worldpos() - target_coords_now[0].worldpos()))
+
+    target_coords_now = [None]
+
+    def pick_smoother(u, target_coords):
+        # 直前の点から大きく動いた解 (腰が別の曲げ方へ移るなど) は、直前の点の解・hover と押し込み後の補間を
+        # 初期値に解き直し、手先の誤差が大きくならない解のうち直前の点からの変化が最も小さい解を採る (直前の点の
+        # 解からだと、目標との差が IK の許容内に収まって動かないまま解けたことになることがあり、誤差で落とす)。
+        best = robot.angle_vector().copy()
+        best_step = step_deg(best)
+        if best_step <= PRESS_IN_PATH_MAX_STEP_DEG:
+            return
+        target_coords_now[0] = target_coords
+        max_error = hand_error() + 1e-3
+        interpolated = (initial_angle_vector
+                        + (goal_angle_vector - initial_angle_vector) * u)
+        for start in (seed['angle_vector'], interpolated):
+            robot.angle_vector(start.copy())
+            sync_leg_mimics(robot)
+            if robot.inverse_kinematics(
+                    target_coords, move_target=move_target,
+                    link_list=upper_links, stop=stop, thre=thre,
+                    rthre=rthre, revert_if_fail=True) is False:
+                continue
+            if not settle_legs(robot, target_coords, move_target, whole_body,
+                               stop, thre, rthre):
+                continue
+            step = step_deg(robot.angle_vector())
+            if step < best_step and hand_error() <= max_error:
+                best_step, best = step, robot.angle_vector().copy()
+        robot.angle_vector(best)
+        sync_leg_mimics(robot)
+
     path = []
     base_path = []
     for k in range(1, n_points):
         move_base(k / float(n_points))
         move_posture(k / float(n_points))
-        target_coords = Coordinates(
-            pos=press_in_target_position(
-                palm, target_rot, k / float(n_points)).tolist(),
-            rot=target_rot)
+        target_coords = press_target(k / float(n_points))
         try:
-            result = robot.inverse_kinematics(
-                target_coords, move_target=move_target,
-                link_list=body_links,
-                stop=stop, thre=thre, rthre=rthre, revert_if_fail=True)
+            result = False
+            if final_first is not None:
+                # 脚を補間の角度のまま腕・腰で解く。解けなければ脚も動かす (掌の向こうの点へ届くよう前へ
+                # 傾く。先頭の点を飛ばすと押し込み後まで一度に動くので飛ばさない)。
+                result = robot.inverse_kinematics(
+                    target_coords, move_target=move_target,
+                    link_list=upper_links,
+                    stop=stop, thre=thre, rthre=rthre, revert_if_fail=True)
+            if result is False:
+                result = robot.inverse_kinematics(
+                    target_coords, move_target=move_target,
+                    link_list=body_links,
+                    stop=stop, thre=thre, rthre=rthre, revert_if_fail=True)
         except Exception as e:
             print('  [press-in] 押し込み区間の IK で例外が発生したため棄却'
                   'します: {}'.format(e))
@@ -3041,7 +3165,10 @@ def _solve_press_in_path(robot, robot_arm, palm, target_rot, stop, thre,
             keep_partial()
             restore()
             return None
+        if final_first is not None:
+            pick_smoother(k / float(n_points), target_coords)
         path.append(robot.angle_vector().copy())
+        seed.update(angle_vector=path[-1].copy(), u=k / float(n_points))
         last_hand[0] = np.asarray(move_target.worldpos(),
                                   dtype=np.float64).copy()
         reached[0] = k / float(n_points)
@@ -3050,14 +3177,13 @@ def _solve_press_in_path(robot, robot_arm, palm, target_rot, stop, thre,
         yaw, _, _ = matrix2ypr(robot.base_link.worldrot())
         base_path.append([float(v) for v in robot.base_link.worldpos()[:2]]
                          + [float(yaw)])
-    move_base(1.0)
-    move_posture(1.0)
-    # 押し込み後の確かめ (手先・視線の IK) がリンクの座標の丸めの履歴によらないように。
-    refresh_link_coords(robot)
-    post = solve_post_process(
-        robot, robot_arm, palm, target_rot, stop=stop, thre=thre,
-        rthre=rthre, gaze_ik_stop=gaze_ik_stop, gaze_ik_rthre=gaze_ik_rthre,
-        gaze=gaze, arm_only_fallback=arm_only_fallback, fix_legs=fix_legs)
+    if final_first is not None:
+        post, final_coords, final_angle_vector = final_first
+        robot.newcoords(final_coords)
+        robot.angle_vector(final_angle_vector)
+        refresh_link_coords(robot)
+    else:
+        post = solve_final()
     if post is None:
         PRESS_IN_FAIL['stage'] = 'post'
         LAST_PRESS_IN_FAILURE = dict(point=n_points, n_points=n_points,
