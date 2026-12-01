@@ -58,6 +58,10 @@ if _SCRIPTS_DIR not in sys.path:
 # GPU メモリの一括確保の失敗ログ (RESOURCE_EXHAUSTED) を出さないため。
 os.environ.setdefault('XLA_PYTHON_CLIENT_PREALLOCATE', 'false')
 
+from aero_demo import xla_flags  # noqa: E402
+
+xla_flags.enable_while_command_buffer()
+
 # jax の永続コンパイルキャッシュ (jax の import より前に設定)。
 os.environ.setdefault(
     'JAX_COMPILATION_CACHE_DIR',

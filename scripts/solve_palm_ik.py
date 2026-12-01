@@ -44,6 +44,9 @@ if _PKG_SRC_DIR not in sys.path:
     sys.path.insert(0, _PKG_SRC_DIR)
 
 from aero_demo import json_io  # noqa: E402  (パス追加後に import)
+from aero_demo import xla_flags  # noqa: E402
+
+xla_flags.enable_while_command_buffer()
 
 # jax の永続コンパイルキャッシュ (jax の import 前に設定する必要がある)。
 os.environ.setdefault(
@@ -113,7 +116,7 @@ DEFAULT_BASE_YAW_RANGE = (-math.pi / 2.0, math.pi / 2.0)
 
 
 # 1 目標姿勢あたりの初期値の数 (0 番目は seed_arm_pose、残りは一様乱数)。
-DEFAULT_ATTEMPTS_PER_POSE = 512
+DEFAULT_ATTEMPTS_PER_POSE = 256
 
 # 干渉回避付きバッチ IK の反復回数・収束閾値。
 DEFAULT_COLLISION_IK_STOP = 80

@@ -12,7 +12,7 @@
 ```
 人物ごと (solve_palm_ik.main / run_camera_pipeline_test.HandshakePlanner.plan)
   └ 台車 x の窓ごと (±0.15 m → ±0.3 m → 無制限, solve_person_ik_side_by_side)
-      ├ 第1段: 干渉回避付きバッチ IK (向き 3 × 初期値 512 を 1 バッチ、目標は hover)
+      ├ 第1段: 干渉回避付きバッチ IK (向き 3 × 初期値 256 を 1 バッチ、目標は hover)
       └ 候補選択 (pick_verified_candidate): コスト昇順に
           ├ hover の事後検証 (自己干渉の貫通 + 人体から 5 cm、差し出した手まわりだけ 2 cm)
           ├ 第2段: 押し込み区間 (solve_press_in): 曲線上 8 点の IK、最後の点が後処理 IK (掌 + 視線)
@@ -276,9 +276,14 @@
   関係なく毎回この回数だけ回すので、実質的なタイムアウトとして働く。
 - 位置誤差 0.03 m 以下 かつ 姿勢誤差 8° 以下 (`DEFAULT_COLLISION_IK_THRE`/`_RTHRE`)。
   干渉の残差は見ない。
-- 初期値は 1 目標あたり 512 個 (`DEFAULT_ATTEMPTS_PER_POSE`)。0 番は種の姿勢
-  (`seed_arm_pose`)、残りは関節・台車の可動域内の一様乱数。
-- `return_all_attempts=True` で、向き 3 × 512 = 1536 個すべてを候補として返す。
+- 初期値は 1 目標あたり 256 個 (`DEFAULT_ATTEMPTS_PER_POSE`)。0 番は種の姿勢
+  (`seed_arm_pose`)、残りは関節・台車の可動域内の一様乱数。512 個から減らすと、
+  実機の保存試行 43 件で計画時間の中央値が約 4 割短くなり、押し込みまで解ける
+  試行は減らなかった (128 個では IK が解けない試行が増えた)。
+- `return_all_attempts=True` で、向き 3 × 256 = 768 個すべてを候補として返す。
+- バッチ IK は反復 (while) のたびに小さなカーネルを大量に起動するので、XLA の
+  command buffer (CUDA graph) の対象に WHILE・CONDITIONAL を足している
+  (`src/aero_demo/xla_flags.py`、`XLA_FLAGS` に指定があればそちらを使う)。
 
 ## 2. 候補選択と事後検証
 

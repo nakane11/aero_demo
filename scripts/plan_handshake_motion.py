@@ -37,6 +37,9 @@ if _PKG_SRC_DIR not in sys.path:
     sys.path.insert(0, _PKG_SRC_DIR)
 
 from aero_demo import json_io  # noqa: E402  (パス追加後に import)
+from aero_demo import xla_flags  # noqa: E402
+
+xla_flags.enable_while_command_buffer()
 
 # jax の永続コンパイルキャッシュ (jax の import 前に設定する必要がある)。
 os.environ.setdefault(
