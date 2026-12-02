@@ -1,4 +1,6 @@
-﻿# PCとロボット(既定 192.168.96.215)の時計ずれを測り、閾値を超えていれば自動で合わせる。
+﻿# PCとロボットの時計ずれを測り、閾値を超えていれば自動で合わせる。
+# ロボットの番地は -Robot、無ければ run_camera_pipeline_test.py が最後に使った
+# ROS_MASTER_URI のホスト (WSL の ~/.ros/aero_demo/robot_host)、それも無ければ 192.168.96.215。
 #
 # Windows本体 (w32time) と WSL (ntpdate) の両方を確認・補正する。WSLの時計はWindowsの
 # 時計へ自動で合わせられるので、必ずWindowsを先に直し、直らなければWSLには触らない。
@@ -15,7 +17,7 @@
 # 実行ポリシーで弾かれる場合: powershell -ExecutionPolicy Bypass -File tools\sync_robot_clock.ps1
 
 param(
-    [string]$Robot = '192.168.96.215',
+    [string]$Robot = '',            # 空なら Get-DefaultRobot
     [string]$Distro = 'Ubuntu-20.04',
     [double]$Threshold = 0.1,       # [s] これを超えたら補正する
     [double]$MaxStepSec = 600,      # [s] resync 後に時計を直接動かすのはこれ未満のずれだけ
@@ -26,6 +28,17 @@ param(
 )
 
 $TaskName = 'SyncRobotClock'
+$FallbackRobot = '192.168.96.215'
+
+# run_camera_pipeline_test.py が残したロボットのホスト (WiFi の切り替えで番地が変わるので、
+# 登録時に固定されるタスクの引数ではなくこれを読む)。読めなければ $FallbackRobot
+function Get-DefaultRobot {
+    # 引用符をネイティブexeに渡すと壊れるので、sh -c の本文に引用符は使わない
+    $out = wsl -d $Distro -e sh -c 'cat $HOME/.ros/aero_demo/robot_host' 2>$null | Out-String
+    $h = $out.Trim()
+    if ($h -match '^[A-Za-z0-9.\-]+$') { return $h }
+    return $FallbackRobot
+}
 
 function Test-Admin {
     $p = New-Object Security.Principal.WindowsPrincipal(
@@ -161,6 +174,8 @@ if ($FixWindowsLog -ne '') {
     Stop-Transcript | Out-Null
     exit 0
 }
+
+if ($Robot -eq '') { $Robot = Get-DefaultRobot }
 
 # 定期実行は画面に出ないので、毎回の結果をログに追記する
 $LogPath = Join-Path $env:LOCALAPPDATA 'sync_robot_clock.log'

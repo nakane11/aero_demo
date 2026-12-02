@@ -8178,6 +8178,19 @@ def measure_robot_clock(host, limit=CLOCK_OFFSET_WARN_SEC):
 
 SYNC_CLOCK_TASK = 'SyncRobotClock'  # sync_robot_clock.ps1 -Install で登録するタスク
 SYNC_CLOCK_TIMEOUT_SEC = 480  # ps1 は WSL の引き戻しが終わるまで最大 300 秒待つ
+# sync_robot_clock.ps1 は -Robot が無いとここに書いたホストを使う (タスクの引数は
+# 登録時に決まるので、WiFi を切り替えてロボットの番地が変わっても追従させるため)
+ROBOT_HOST_FILE = os.path.expanduser('~/.ros/aero_demo/robot_host')
+
+
+def save_robot_host(host):
+    """時計合わせのタスクが使うロボットのホストを ``ROBOT_HOST_FILE`` に残す。"""
+    try:
+        os.makedirs(os.path.dirname(ROBOT_HOST_FILE), exist_ok=True)
+        with open(ROBOT_HOST_FILE, 'w') as f:
+            f.write(host + '\n')
+    except OSError as e:
+        print('[clock][WARN] {} に書けませんでした: {}'.format(ROBOT_HOST_FILE, e))
 
 
 def run_sync_clock_task():
@@ -8249,6 +8262,7 @@ def check_robot_clock_offset(auto_sync=True):
     host = urlparse(os.environ.get('ROS_MASTER_URI', '')).hostname
     if host in (None, 'localhost', '127.0.0.1'):
         return
+    save_robot_host(host)
     if not measure_robot_clock(host):
         return
     if not auto_sync:
