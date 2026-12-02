@@ -248,8 +248,9 @@ SPEECH_RESULT_TIMEOUT = 60.0  # [s]
 SPEECH_FALLBACK_BASE = 3.0
 SPEECH_FALLBACK_PER_CHAR = 0.2
 # 実機の sound_play (robotsound_jp) が音声合成に使う VOICEVOX エンジン。実機側の
-# 環境変数 VOICEVOX_TEXTTOSPEECH_URL/PORT と同じ (エンジンはこの PC で動かす)。
-VOICEVOX_ENGINE_URL = 'http://192.168.97.180:50021'
+# 環境変数 VOICEVOX_TEXTTOSPEECH_URL/PORT と同じ (エンジンはこの PC で動かす。
+# ロボットからは tailscale で届くので、PC の tailscale の番地)。
+VOICEVOX_ENGINE_URL = 'http://100.122.226.14:50021'
 VOICEVOX_CHECK_TIMEOUT = 2.0  # [s]
 # 声で ARM する (ARM ボタンと同じ)。ros_speech_recognition の認識結果で、IDLE の
 # ときに「(エアロ、) 手を繋いで」を聞いたら ARMED にして返事をする。空白・句読点を
