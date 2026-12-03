@@ -241,6 +241,74 @@ python3 scripts/ros/run_camera_pipeline_test.py \
 (既知の問題。回避策は [`docs/jax_compilation_cache.md`](docs/jax_compilation_cache.md) 6 節
 と各試行の `replay.sh`)。
 
+### 細い回線 (sanshiro など) ではロボットで検出する
+
+WiFi「sanshiro」では、ロボットから PC へ流せるのが tailscale の中継 (DERP) 越しに
+1〜2.5 Mbit/s (場所で大きく変わる) で、画像を PC へ送ると数秒遅れる。そのときは、
+人・手の検出 (遠くを塗る・Holistic・Hands・深度での 3D 化・見張りの
+PoseLandmarker) をロボットの `scripts/ros/robot_perception_node.py` で行い、PC は
+結果だけ (1 組 1〜3 kB) を受けて判定・IK・計画を今までどおり行う。ロボット
+(aerov、i5-7500T) で 6〜9 組/秒、撮影から PC の判定まで中央 0.3 秒 (PC で検出する
+ときより約 0.1 秒長い)。
+
+ロボットには aero_demo を置かない (ロボットからは GitHub に入れず、Python も 3.8)。
+`tools/robot_perception/deploy.sh` が使うファイルだけをロボットの `~/aero_perception/`
+へ scp で写す: `robot_perception_node.py`・`tools/robot_perception/` の `run.sh`・
+`record.sh`・`setup_venv.sh`・`src/aero_demo/` のうち
+`remote_perception.DEPLOY_MODULES` のモジュール・見張りのモデル
+(`~/.mediapipe/models/pose_landmarker_lite.task`)・版 (`VERSION`)。初回は venv
+`~/venv/aero_perception` (mediapipe 0.10.9) も作る。直すのは aero_demo の方で、
+ロボットの上で直しても次に配ると上書きされる。ロボットのノードは写したコードの
+中身のハッシュを結果に付けて送り、PC のノードは自分の木の同じファイルと違えば
+起動直後に赤字で知らせる (配り忘れ・立ち上げ直し忘れ)。
+
+```bash
+# 1. PC (WSL) から配る (コードを変えたら毎回)
+bash tools/robot_perception/deploy.sh
+# 2. ロボットで起動 (Ctrl-C で止まる。ZBOX の GPU は使わない: 動かすと USB 3.0 の
+#    ポートの機器が切れ aero_ros_controller が止まるので、EGL を mesa に向けている)
+ssh -t leus@100.90.41.113 'bash ~/aero_perception/run.sh'
+# 3. PC では decompress.launch を立てず (画像が回線を流れる)、頭 -> カメラの TF だけ出す
+rosrun tf2_ros static_transform_publisher 0.02918 0.00703 0.19434 -0.004963 -0.024023 0.012764 0.999618 head_link camera_link
+# 4. PC のノード (いつもの引数に --remote-perception を足す)
+python3 scripts/ros/run_camera_pipeline_test.py --remote-perception /robot_perception ...
+```
+
+PC のノードの起動時に「ロボットのコードはこの木と同じです」と出れば配った版で
+動いている。「実機への接続が完了しました」の後に赤字の警告 (action が応答しない)
+が出たら実機の腕・首は動かせない。実行中に「ロボットの結果が 3 秒届いていません」
+が出るのは、ロボットのノードが止まったか回線が途切れたとき (12/03 は WiFi の
+アクセスポイントの切り替えで上下とも 6〜10 秒止まった)。
+
+PC がロボットのトピックをそのまま受けると、/scan (40 Hz) だけで 2.4 Mbit/s、
+/tf 0.7、/odom 0.3、コントローラの状態 0.3、動いている間の軌道のフィードバック
+0.5 Mbit/s あり、回線 (DERP の中継で 1〜2 Mbit/s) が埋まって検出結果も
+/joint_states も数秒遅れる。`--remote-perception` のときは、ロボットのノードが
+絞って出し直す `/robot_perception/tf` (odom -> base_link・map -> odom は毎回、
+腕・首のリンクは 2 Hz、地図の場所の印などは出さない)・`/robot_perception/scan`
+(10 Hz・強度なし)・`/robot_perception/odom` (20 Hz) を受け、使っていない
+コントローラの状態と軌道のフィードバックは受けない (合計 約 0.8 Mbit/s)。
+PC で /tf や画像を購読するほかのもの (rviz・`rostopic hz`・
+`handshake_viewer.py --ros` など) は立てない。
+
+録画も分ける。rosbag は PC のノードとは別に購読するので、いつもの
+`record_camera_pipeline.launch` を PC で立てると /scan・/tf などが絞る前の量で
+回線に乗り、/joint_states が数秒遅れて実機の動作が止まる (12/03)。
+
+```bash
+# PC: PC のノードの出力とロボットの検出結果だけ
+roslaunch aero_demo record_camera_pipeline.launch remote:=true
+# ロボット: /scan・/tf・/joint_states・コントローラなど (IMAGES=1 でカメラ画像も、
+# 画像なしで 1 分約 30 MB、空きが 5 GB 未満なら録らない)
+ssh -t leus@100.90.41.113 'bash ~/aero_perception/record.sh'
+# 終わったらロボットの ~/aero_perception/bags/ から PC へ取ってくる (試行中は回線を使うのでしない)
+scp leus@100.90.41.113:aero_perception/bags/robot_<日時>.bag data/bags/
+```
+
+カメラ画像は PC に届かないので、押し込み後などの画像は保存しない
+(検出結果は `~detections`・`record.json` に残る)。画面の画像はロボットが骨格の
+点を描いた 320 px の JPEG (0.5 Hz)。
+
 次の詳細は [`docs/dev_tools.md`](docs/dev_tools.md) にまとめてある。
 
 - 掌の差し出しを自動で切り出して保存する `tools/ros/record_palm_offer_clips.py` と、

@@ -42,8 +42,9 @@ import rospy
 import message_filters
 import tf2_ros
 import trajectory_msgs.msg
-from sensor_msgs.msg import CameraInfo, Image, JointState, LaserScan
-from std_msgs.msg import String
+from sensor_msgs.msg import (
+    CameraInfo, CompressedImage, Image, JointState, LaserScan)
+from std_msgs.msg import String, UInt8MultiArray
 from speech_recognition_msgs.msg import SpeechRecognitionCandidates
 from std_srvs.srv import SetBool, Trigger, TriggerResponse
 
@@ -89,6 +90,8 @@ from aero_demo import skeleton_drawing  # noqa: E402
 from aero_demo import viewer_nav  # noqa: E402
 from aero_demo.people_pose_estimator import (  # noqa: E402
     CameraIntrinsics, PeoplePoseEstimator)
+from aero_demo.people_pose_types import INDEX2LIMBNAME  # noqa: E402
+from aero_demo import remote_perception  # noqa: E402
 from aero_demo import scan_matching  # noqa: E402
 from aero_demo import skeleton_filters  # noqa: E402
 from aero_demo.ros_camera_utils import (  # noqa: E402
@@ -1846,6 +1849,38 @@ class HandshakePlanner(object):
         return transition
 
 
+# --remote-perception で受けた 2D 関節を並べ直す順 (PeoplePoseEstimator と同じ)。
+# [s] --remote-perception で計画中でないのにロボットの結果がこれだけ届かなければ警告。
+REMOTE_FRAME_TIMEOUT = 3.0
+# --remote-perception のとき受けないコントローラの状態 (remote_perception_remaps)。
+REMOTE_UNUSED_CONTROLLER_STATE_TOPICS = tuple(
+    '/{}_controller/state'.format(c)
+    for c in ('larm', 'rarm', 'head', 'waist', 'lifter'))
+REMOTE_LIMB_NAMES = (list(INDEX2LIMBNAME)
+                     + ['{}Hand{}'.format(side, i)
+                        for side in 'RL' for i in range(21)])
+
+
+class RemotePoseEstimator(object):
+    """``--remote-perception`` のときの ``pose_estimator`` の代わり.
+
+    骨格・手の検出はロボット (robot_perception_node.py) が行うので、ここでは
+    追跡のやり直し (``reset_tracking``) の回数を数えるだけ (指示でロボットへ送る)。
+    """
+
+    def __init__(self):
+        self.reset_count = 0
+
+    def reset_tracking(self):
+        self.reset_count += 1
+
+    def keep_spare(self, enabled=True):
+        pass
+
+    def close(self):
+        pass
+
+
 class HandshakePipelineNode(object):
     """カメラ入力 -> 骨格推定 -> (ARM ボタン押下時) 掌推定・IK を行うノード."""
 
@@ -1856,23 +1891,27 @@ class HandshakePipelineNode(object):
             cache_time=rospy.Duration(args.tf_cache_time))
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
 
-        self.pose_estimator = PeoplePoseEstimator(
-            use_hand=True,
-            min_detection_confidence=args.min_detection_confidence,
-            min_tracking_confidence=args.min_tracking_confidence,
-            min_visibility=args.min_visibility,
-            min_joints=args.min_joints,
-            max_z_diff=args.max_z_diff,
-            min_body_size=args.min_body_size,
-            max_body_size=args.max_body_size,
-            max_limb_length=args.max_limb_length,
-            max_hand_segment_length=args.max_hand_segment_length,
-            max_hand_reach=args.max_hand_reach,
-            depth_patch_size=args.depth_patch_size)
-        self.pose_estimator.estimate_hands_3d(
-            np.zeros((240, 320, 3), dtype=np.uint8),
-            np.zeros((240, 320), dtype=np.float32),
-            CameraIntrinsics(fx=300.0, fy=300.0, cx=160.0, cy=120.0))
+        if args.remote_perception:
+            # 骨格・手の検出はロボット (robot_perception_node.py) で行う。
+            self.pose_estimator = RemotePoseEstimator()
+        else:
+            self.pose_estimator = PeoplePoseEstimator(
+                use_hand=True,
+                min_detection_confidence=args.min_detection_confidence,
+                min_tracking_confidence=args.min_tracking_confidence,
+                min_visibility=args.min_visibility,
+                min_joints=args.min_joints,
+                max_z_diff=args.max_z_diff,
+                min_body_size=args.min_body_size,
+                max_body_size=args.max_body_size,
+                max_limb_length=args.max_limb_length,
+                max_hand_segment_length=args.max_hand_segment_length,
+                max_hand_reach=args.max_hand_reach,
+                depth_patch_size=args.depth_patch_size)
+            self.pose_estimator.estimate_hands_3d(
+                np.zeros((240, 320, 3), dtype=np.uint8),
+                np.zeros((240, 320), dtype=np.float32),
+                CameraIntrinsics(fx=300.0, fy=300.0, cx=160.0, cy=120.0))
 
         # IK・軌道計画 (IK は指なし、画面は指ありの display_robot)。
         self.planner = HandshakePlanner(args)
@@ -2055,6 +2094,13 @@ class HandshakePipelineNode(object):
                 self.ri = AeroROSRobotInterface(self.real_robot, odom_topic='/odom')
                 print('[execute] 実機への接続が完了しました (--auto-execute={})。'
                       .format(args.auto_execute))
+                if not getattr(self.ri, 'controller_param_table', None):
+                    print('\033[31m[execute][WARN] 腕・首などの action が応答せず、'
+                          '実機の腕・首は動かせません (ロボットの制御が動いているか'
+                          '確かめてください)。\033[0m')
+                if args.remote_perception:
+                    print('[remote-perception] 軌道の action のフィードバック {} 個の'
+                          '購読をやめました。'.format(drop_action_feedback(self.ri)))
             except Exception as exc:  # noqa: BLE001  (実機/ROS 環境が無くても viewer 単体としては動作を継続したい)
                 self.real_robot = None
                 self.ri = None
@@ -2137,22 +2183,26 @@ class HandshakePipelineNode(object):
             VOICE_ARM_TOPIC, SpeechRecognitionCandidates, self._on_voice,
             queue_size=1)
 
-        # camera_info は同期に含めず最新 1 つだけ持つ (画像が遅れると組ができない)。
-        self._latest_camera_info = None
-        self.info_sub = rospy.Subscriber(
-            args.camera_info_topic, CameraInfo, self._on_camera_info,
-            queue_size=1)
-        # 既定の購読は待ち行列が無制限で、処理が追いつかないと古い画像を順に
-        # 処理する (撮影から判定まで 0.5 秒前後遅れる) ので、待ち行列を 1 に
-        # して古い画像を捨てる。
-        sub_kwargs = dict(queue_size=1, buff_size=2 ** 26)
-        color_sub = message_filters.Subscriber(args.color_topic, Image,
-                                               **sub_kwargs)
-        depth_sub = message_filters.Subscriber(args.depth_topic, Image,
-                                               **sub_kwargs)
-        self.sync = message_filters.ApproximateTimeSynchronizer(
-            [color_sub, depth_sub], queue_size=5, slop=0.1)
-        self.sync.registerCallback(self._on_frame)
+        if args.remote_perception:
+            self._setup_remote_perception(args.remote_perception)
+        else:
+            # camera_info は同期に含めず最新 1 つだけ持つ (画像が遅れると組が
+            # できない)。
+            self._latest_camera_info = None
+            self.info_sub = rospy.Subscriber(
+                args.camera_info_topic, CameraInfo, self._on_camera_info,
+                queue_size=1)
+            # 既定の購読は待ち行列が無制限で、処理が追いつかないと古い画像を
+            # 順に処理する (撮影から判定まで 0.5 秒前後遅れる) ので、待ち行列を
+            # 1 にして古い画像を捨てる。
+            sub_kwargs = dict(queue_size=1, buff_size=2 ** 26)
+            color_sub = message_filters.Subscriber(args.color_topic, Image,
+                                                   **sub_kwargs)
+            depth_sub = message_filters.Subscriber(args.depth_topic, Image,
+                                                   **sub_kwargs)
+            self.sync = message_filters.ApproximateTimeSynchronizer(
+                [color_sub, depth_sub], queue_size=5, slop=0.1)
+            self.sync.registerCallback(self._on_frame)
         self.joint_states_sub = rospy.Subscriber(
             args.joint_states_topic, JointState, self._on_joint_states,
             queue_size=1)
@@ -2473,14 +2523,41 @@ class HandshakePipelineNode(object):
             with self._lock:
                 self._viewer_camera_raw = color
                 self._viewer_camera_overlay = overlay
+
+        def estimate_hands():
+            return self.pose_estimator.estimate_hands_3d(
+                detect_color, depth_m, intrinsics,
+                output_transform=camera_to_base, mask=view)
+        self._process_detections(
+            color_msg.header.stamp, camera_to_base, intrinsics,
+            (color.shape[1], color.shape[0]), people, joints_2d,
+            estimate_hands, color=color, depth_m=depth_m)
+
+    def _process_detections(self, stamp, camera_to_base, intrinsics,
+                            image_size, people, joints_2d, estimate_hands,
+                            color=None, depth_m=None, odom_from_base=None):
+        """1 組の検出結果から先 (平滑化・首の追従・差し出しの判定・手の検出の
+        受け渡し) を行う。画像を PC で処理するとき (``_on_frame``) とロボットの
+        結果を受けたとき (``_on_remote_frame``) で共通。
+
+        ``estimate_hands`` は Hands の結果を返す関数 (要るときだけ呼ぶ。ロボットが
+        回していなければ None)。``color``・``depth_m`` は手のフレームの保存用
+        (ロボットで処理したときは None)。``odom_from_base`` は撮影時刻の
+        odom <- base_link (None なら TF で引く)。
+        """
+        def odom_at_stamp():
+            if odom_from_base is not None:
+                return odom_from_base
+            return self._lookup_odom_from_base(stamp)
+
+        width, height = image_size
         is_base_frame = camera_to_base is not None
         raw_joint_positions = people[0] if people else None
         if (self.multi_watcher is not None and is_base_frame and joints_2d
                 and self.state in ('idle', 'armed')):
             if self.multi_watcher.check_focus(
                     raw_joint_positions, self._joints_box(joints_2d[0]),
-                    color_msg.header.stamp.to_sec(), color.shape[1],
-                    color.shape[0]):
+                    stamp.to_sec(), width, height):
                 # 椅子などに張り付いた Holistic を、その範囲を塗って作り直す。
                 print('[multi-person] 人でないもの (鼻・肩が床から {:.1f} m '
                       '未満) を見ていたので、そこを塗って探し直します。'.format(
@@ -2492,7 +2569,7 @@ class HandshakePipelineNode(object):
         preview_joint_positions = (
             None if raw_joint_positions is None
             else self._joint_smoother.update(
-                raw_joint_positions, t=color_msg.header.stamp.to_sec(),
+                raw_joint_positions, t=stamp.to_sec(),
                 frame_key=is_base_frame))
         armed_joint_positions = (
             preview_joint_positions if is_base_frame else None)
@@ -2504,8 +2581,7 @@ class HandshakePipelineNode(object):
         if torso_points:
             person_seen = (
                 time.time(), np.mean(np.asarray(torso_points), axis=0),
-                face_point(armed_joint_positions),
-                self._lookup_odom_from_base(color_msg.header.stamp))
+                face_point(armed_joint_positions), odom_at_stamp())
 
         with self._lock:
             self._latest_joint_positions = preview_joint_positions
@@ -2520,12 +2596,12 @@ class HandshakePipelineNode(object):
         detection = None
         if self.detections_pub.get_num_connections() > 0:
             detection = dict(
-                stamp=color_msg.header.stamp.to_sec(), state=self.state,
+                stamp=stamp.to_sec(), state=self.state,
                 frame=('base_link' if is_base_frame else 'camera'),
                 camera_to_base=camera_to_base,
                 intrinsics=dict(fx=intrinsics.fx, fy=intrinsics.fy,
                                 cx=intrinsics.cx, cy=intrinsics.cy,
-                                width=color.shape[1], height=color.shape[0]),
+                                width=width, height=height),
                 n_people=len(people),
                 # 2D は [u, v, visibility] (手は [u, v, MediaPipe の推定深度, 1])。
                 joints_2d=({j['limb']: [j['x'], j['y']] + (
@@ -2537,41 +2613,222 @@ class HandshakePipelineNode(object):
                 hands=None,
                 multi_person=(None if self.multi_watcher is None
                               else self.multi_watcher.summary()))
+        hands = None
         if ((hand_frames_requested or hand_tracking or armed
              or hand_follow is not None) and is_base_frame):
-            hands = self.pose_estimator.estimate_hands_3d(
-                detect_color, depth_m, intrinsics,
-                output_transform=camera_to_base, mask=view)
+            hands = estimate_hands()
+        if hands is not None:
             if detection is not None:
                 detection['hands'] = hands
-            stamp = color_msg.header.stamp.to_sec()
+            t = stamp.to_sec()
             if hand_follow is not None:
                 self._update_hand_follow(
-                    hands, hand_follow, camera_to_base,
-                    self._lookup_odom_from_base(color_msg.header.stamp),
-                    color_msg.header.stamp)
+                    hands, hand_follow, camera_to_base, odom_at_stamp(), stamp)
             with self._lock:
                 if armed:
                     self._offer_hands.append(
-                        (stamp, hands, np.asarray(camera_to_base)[:3, 3]))
+                        (t, hands, np.asarray(camera_to_base)[:3, 3]))
                     while (self._offer_hands and self._offer_hands[0][0]
-                           < stamp - OFFER_HANDS_WINDOW):
+                           < t - OFFER_HANDS_WINDOW):
                         self._offer_hands.popleft()
                 if self._hand_frames_requested:
                     self._hand_frames.append(dict(
                         hands=hands, color=color, depth=depth_m,
                         camera_to_base=camera_to_base, intrinsics=intrinsics,
-                        stamp=color_msg.header.stamp.to_sec()))
+                        stamp=t))
 
         if self.state == 'armed' and armed_joint_positions is not None:
             self.offered_hand_selector.robot_position = \
                 self._resolve_robot_position()
             # 差し出し判定の内訳を足してから出す (計画は同じスレッドで長くかかる)。
-            self._try_handshake(armed_joint_positions,
-                                color_msg.header.stamp.to_sec(),
+            self._try_handshake(armed_joint_positions, stamp.to_sec(),
                                 detection=detection)
         else:
             self._publish_detection(detection)
+
+    # ------------------------------------------------------------------
+    # ロボットで画像を処理する形 (--remote-perception)
+    # ------------------------------------------------------------------
+    def _setup_remote_perception(self, prefix):
+        """ロボットの robot_perception_node.py の結果を画像の代わりに受ける.
+
+        ロボットからは 1 組ごとの検出結果 (``<prefix>/frames``) と表示用の小さな
+        画像 (``<prefix>/overlay/compressed``) を受け、ロボットへは指示
+        (``<prefix>/control``: Hands を回すか・追跡のやり直し・ほかの人を塗る
+        範囲・計画中か) を送る。
+        """
+        prefix = prefix.rstrip('/')
+        self._remote_stats = collections.deque()
+        self._remote_last_frame = time.time()
+        # ロボットのコード (deploy.sh で写したもの) と比べる、この木の同じファイルの
+        # 中身のハッシュ。
+        here = os.path.dirname(os.path.abspath(__file__))
+        self._remote_code = dict(
+            hash=remote_perception.code_hash(
+                os.path.join(here, 'robot_perception_node.py'),
+                os.path.dirname(os.path.abspath(remote_perception.__file__))),
+            commit=remote_perception.git_commit(__file__))
+        self._remote_code_seen = None
+        self._remote_code_missing = 0  # ハッシュの付いていない結果の数
+        self._remote_control_pub = rospy.Publisher(
+            prefix + '/control', String, queue_size=1, latch=True)
+        self.remote_frames_sub = rospy.Subscriber(
+            prefix + '/frames', UInt8MultiArray, self._on_remote_frame,
+            queue_size=1, buff_size=2 ** 22)
+        self.remote_overlay_sub = rospy.Subscriber(
+            prefix + '/overlay/compressed', CompressedImage,
+            self._on_remote_overlay, queue_size=1, buff_size=2 ** 22)
+        threading.Thread(target=self._remote_control_loop, daemon=True).start()
+        print('[remote-perception] 人・手の検出はロボット ({}) で行い、結果だけを'
+              '受け取ります。'.format(prefix))
+
+    def _remote_control(self):
+        """今の状態からロボットへの指示 (``remote_perception.control_payload``)."""
+        with self._lock:
+            hands = (self._hand_frames_requested or self._hand_tracking
+                     or self._hand_follow is not None)
+        hands = hands or self.state == 'armed'
+        robot = self.offered_hand_selector.robot_position
+        if robot is None:
+            robot = self.robot_position
+        return remote_perception.control_payload(
+            hands, self.pose_estimator.reset_count,
+            None if self.multi_watcher is None else self.multi_watcher.view,
+            self._busy,
+            # _multi_person_view の lock と同じ: 確定した後は見る人を変えない。
+            watch_locked=self.state not in ('idle', 'armed'),
+            robot_position=robot)
+
+    def _remote_control_loop(self):
+        """指示が変わったらすぐ (変わらなくても 1 秒ごとに) ロボットへ送る.
+
+        計画中でないのにロボットの結果が ``REMOTE_FRAME_TIMEOUT`` 秒届かなければ
+        10 秒ごとに警告する (ロボットのノードが止まった・つながらない)。
+        """
+        last_key, last_time, last_warn = None, 0.0, 0.0
+        while not rospy.is_shutdown():
+            try:
+                control = self._remote_control()
+            except AttributeError:  # 初期化の途中
+                time.sleep(0.05)
+                continue
+            # 手先の位置は揺れるので、変わったかの判定には入れない。
+            key = json.dumps(dict(control, robot_position=None),
+                             sort_keys=True)
+            now = time.time()
+            if key != last_key or now - last_time > 1.0:
+                self._remote_control_pub.publish(String(data=json.dumps(control)))
+                last_key, last_time = key, now
+            silent = now - self._remote_last_frame
+            if (not self._busy and silent > REMOTE_FRAME_TIMEOUT
+                    and now - last_warn > 10.0):
+                print('[remote-perception][WARN] ロボットの結果が {:.0f} 秒届いて'
+                      'いません (robot_perception_node.py が動いているか、'
+                      'ROS でつながっているかを確かめてください)。'.format(silent))
+                last_warn = now
+            time.sleep(0.02)
+
+    def _on_remote_frame(self, msg):
+        self._remote_last_frame = time.time()
+        try:
+            payload = remote_perception.decode(msg.data)
+        except Exception as exc:  # noqa: BLE001
+            rospy.logwarn_throttle(5.0, '[remote-perception] 結果を読めません '
+                                   '({!r})'.format(exc))
+            return
+        self._log_remote_stats(payload, len(msg.data))
+        self._check_remote_code(payload.get('code'))
+        if self._busy:
+            return
+        stamp = rospy.Time(*payload['stamp'])
+        camera_to_base = remote_perception.matrix_from_rows(payload['c2b'])
+        odom_from_base = remote_perception.matrix_from_rows(payload['odom'])
+        intrinsics = CameraIntrinsics(*payload['K'])
+        watch = payload.get('watch')
+        if (self.multi_watcher is not None and watch is not None
+                and camera_to_base is not None):
+            # 見張りの重い方 (PoseLandmarker) はロボット、軽い方 (番号付け・
+            # 見る人の選択・見渡し) はここ (_multi_person_view と同じ)。
+            self.multi_watcher.lock(self.state not in ('idle', 'armed'))
+            self.multi_watcher.glance_enabled = (
+                self.args.head_glance and self.args.head_tracking
+                and self.state == 'armed')
+            _view, switched = self.multi_watcher.apply(
+                remote_perception.unpack_watch_people(watch['people']),
+                watch['t'], watch['w'], watch['h'])
+            if switched:
+                self._on_multi_person_switch()
+        hands = payload.get('hands')
+        self._process_detections(
+            stamp, camera_to_base, intrinsics, (payload['w'], payload['h']),
+            payload['people'],
+            remote_perception.unpack_joints_2d(payload['j2d'],
+                                               REMOTE_LIMB_NAMES),
+            lambda: hands, odom_from_base=odom_from_base)
+
+    def _check_remote_code(self, code):
+        """ロボットのコードのハッシュ ``code`` がこの木と違えば知らせる (ロボットの
+        ハッシュが変わったときだけ表示する)。ハッシュを送らない古い版のノードは、
+        付いていない結果が ``3 * CODE_EVERY`` 組続いたら知らせる。"""
+        if not code:
+            self._remote_code_missing += 1
+            if (self._remote_code_seen is None and self._remote_code_missing
+                    == 3 * remote_perception.CODE_EVERY):
+                print('\033[31m[remote-perception][WARN] ロボットのノードがコードの'
+                      'ハッシュを送ってきません (照合を入れる前の古い版)。bash '
+                      'tools/robot_perception/deploy.sh で配り、ロボットの run.sh を'
+                      '立ち上げ直してください。\033[0m')
+            return
+        if code.get('hash') == self._remote_code_seen:
+            return
+        self._remote_code_seen = code.get('hash')
+        mine = self._remote_code
+        if code.get('hash') == mine['hash']:
+            print('[remote-perception] ロボットのコードはこの木と同じです '
+                  '({}、ロボットの版 {})。'.format(mine['hash'], code.get('commit')))
+            return
+        print('\033[31m[remote-perception][WARN] ロボットのコード ({}、版 {}) が'
+              'この木 ({}、版 {}) と違います。bash tools/robot_perception/'
+              'deploy.sh で配り、ロボットの run.sh を立ち上げ直してください。'
+              '\033[0m'.format(code.get('hash'), code.get('commit'),
+                               mine['hash'], mine['commit']))
+
+    def _log_remote_stats(self, payload, nbytes):
+        """10 秒ごとに受けた組の数・大きさ・ロボットの処理時間・遅れを出す."""
+        now = time.time()
+        stats = self._remote_stats
+        if stats and now - stats[-1][0] > 1.0:
+            stats.clear()  # 計画中などで届かなかった間は数えない
+        age = (rospy.Time.now() - rospy.Time(*payload['stamp'])).to_sec()
+        stats.append((now, nbytes, payload.get('proc_ms') or 0.0, age,
+                      payload.get('pair_dt') or 0.0))
+        if now - stats[0][0] < 10.0:
+            return
+        n, span = len(stats), now - stats[0][0]
+
+        def median(i):
+            return sorted(s[i] for s in stats)[n // 2]
+        print('[remote-perception] {:.1f} 組/秒、{:.1f} kB/組 ({:.3f} Mbit/s)、'
+              'ロボットの処理 {:.0f} ms・届いた時点の古さ {:.2f} 秒・カラーと深度の'
+              '時刻差 {:.0f} ms (中央)'.format(
+                  (n - 1) / span, sum(s[1] for s in stats) / n / 1e3,
+                  sum(s[1] for s in stats) * 8 / span / 1e6, median(2),
+                  median(3), 1e3 * median(4)))
+        stats.clear()
+
+    def _on_remote_overlay(self, msg):
+        """ロボットが骨格の点を描いた小さな画像を、画面と ``~skeleton_image`` へ."""
+        image = cv2.imdecode(np.frombuffer(msg.data, np.uint8),
+                             cv2.IMREAD_COLOR)
+        if image is None:
+            return
+        if self.skeleton_image_pub.get_num_connections() > 0:
+            self.skeleton_image_pub.publish(
+                ndarray_to_imgmsg(image, 'bgr8', msg.header))
+        if self._viewer_camera_image is not None:
+            with self._lock:
+                self._viewer_camera_raw = image
+                self._viewer_camera_overlay = None
 
     # ------------------------------------------------------------------
     # 複数人の見張り (--multi-person-model)
@@ -2603,6 +2860,11 @@ class HandshakePipelineNode(object):
                 switch_score=args.multi_person_switch_score,
                 switch_margin=args.multi_person_switch_margin,
                 switch_hold=args.multi_person_switch_hold))
+        if args.remote_perception:
+            # PoseLandmarker はロボットで回し、結果を _on_remote_frame で受ける。
+            print('[multi-person] 見張りを有効にしました (PoseLandmarker は'
+                  'ロボット)。')
+            return
         self._watch_lock = threading.Lock()
         self._watch_event = threading.Event()
         self._watch_input = None
@@ -7859,6 +8121,12 @@ def build_arg_parser():
     parser.add_argument('--camera-info-topic', type=str,
                         default='/camera/color/camera_info')
     parser.add_argument(
+        '--remote-perception', type=str, default='', metavar='NODE',
+        help='人・手の検出をロボットの robot_perception_node.py (ノード名、例 '
+             '/robot_perception) で行い、画像の代わりに結果だけを受ける (細い'
+             '回線用)。カメラ画像は届かないので保存もしない。/tf と /scan も '
+             'そのノードが絞って出し直す NODE/tf・NODE/scan を受ける。')
+    parser.add_argument(
         '--no-viewer', action='store_true',
         help='このノードの画面 (viser) を作らない。表示は '
              'scripts/handshake_viewer.py --ros で行う (ARM/RESET もそちらのボタン)。')
@@ -8299,6 +8567,52 @@ def _check_voicevox_engine(url):
               'docker_only:=true\033[0m'.format(url, exc))
 
 
+def remote_perception_remaps(args):
+    """``--remote-perception`` のときに細い回線を埋めないよう付け替えるトピック
+    (``rospy.init_node`` に渡す ``from:=to`` の並び)。``args.scan_topic`` も変える.
+
+    /tf (0.7 Mbit/s)・/scan (40 Hz、2.4 Mbit/s)・/odom (50 Hz、0.3 Mbit/s) をそのまま
+    受けると回線が埋まり、検出結果も /joint_states も数秒遅れる (12/03 実機)。ロボットの
+    robot_perception_node.py が絞って出し直したものを受ける。実機の接続
+    (AeroROSRobotInterface) が購読するコントローラの状態 (0.3 Mbit/s) は
+    scikit-robot が保存するだけなので、誰も出さないトピックへ付け替えて受けない
+    (軌道のフィードバックは ``drop_action_feedback``)。
+    """
+    prefix = args.remote_perception.rstrip('/')
+    remaps = {'/tf': prefix + '/tf', '/odom': prefix + '/odom'}
+    for name in REMOTE_UNUSED_CONTROLLER_STATE_TOPICS:
+        remaps[name] = prefix + '/unused' + name
+    if args.scan_topic == '/scan':
+        args.scan_topic = prefix + '/scan'
+    print('[remote-perception] /tf・/odom・{} はロボットが絞ったものを受け、'
+          'コントローラの状態・軌道のフィードバックは受けません。'.format(
+              args.scan_topic))
+    return ['{}:={}'.format(k, v) for k, v in remaps.items()]
+
+
+def drop_action_feedback(ri):
+    """実機の接続 ``ri`` の軌道の action のフィードバックの購読をやめる (やめた数).
+
+    動いている間 6 つで 0.5 Mbit/s あり細い回線を埋めるが、scikit-robot も
+    このノードも使わない。actionlib はフィードバックの送り手が status の送り手と
+    同じノードかを wait_for_server で確かめる (付け替えや中継ではサーバ無しと
+    みなされ実機の操作が無効になった、12/03) ので、接続が済んでから外す
+    (wait_for_server は接続のときだけ)。
+    """
+    clients = list(getattr(ri, 'controller_actions', []))
+    base = getattr(ri, 'move_base_trajectory_action', None)
+    if base is not None:
+        clients.append(base)
+    dropped = 0
+    for client in clients:
+        subscriber = getattr(getattr(client, 'action_client', None),
+                             'feedback_sub', None)
+        if subscriber is not None:
+            subscriber.unregister()
+            dropped += 1
+    return dropped
+
+
 def main():
     parser = build_arg_parser()
     args, _ = parser.parse_known_args(rospy.myargv()[1:])
@@ -8307,7 +8621,11 @@ def main():
     log_path = setup_log_dir()
     print('[log] 詳細なログ ([debug] など) は画面に出さず {} 以下に試行 (人) '
           'ごとのファイルで保存します (起動時: {})。'.format(LOG_DIR, log_path))
-    if not args.save_images:
+    if args.remote_perception and args.save_images:
+        args.save_images = False
+        print('[log] --remote-perception: カメラ画像は PC に届かないので保存'
+              'しません (検出結果は ~detections と record.json に残します)。')
+    elif not args.save_images:
         print('[log] --no-save-images: カメラ画像はファイルに保存しません '
               '(検出結果は ~detections と record.json に残します)。')
 
@@ -8325,7 +8643,10 @@ def main():
         # rosbag を別に再生しているとき (use_sim_time) は測らない
         check_robot_clock_offset(auto_sync=args.clock_sync)
 
-    rospy.init_node('run_camera_pipeline_test')
+    init_argv = sys.argv
+    if args.remote_perception:
+        init_argv = sys.argv + remote_perception_remaps(args)
+    rospy.init_node('run_camera_pipeline_test', argv=init_argv)
     import qprof
     qprof.install()  # MFIX_QPROF のときだけ時間の内訳を測る (無ければ何もしない)
     node = HandshakePipelineNode(args)

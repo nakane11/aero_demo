@@ -19,6 +19,15 @@
 
        録画した全体 bag は data/bags/ に溜まる。テストに使う区間は切り出して
        data/real/<日付>/ に置き、元 bag は消してよい (docs/test_data.md)。
+
+       細い回線 (run_camera_pipeline_test.py remote-perception) では remote:=true:
+         roslaunch aero_demo record_camera_pipeline.launch remote:=true
+       PC のノードの出力 (~detections・~status・~plan) とロボットの検出結果
+       (/robot_perception/frames・control) だけを録る。rosbag は PC のノードとは別に
+       購読するので、/scan・/tf などを PC で録ると約 3.8 Mbit/s が回線に乗り、
+       /joint_states が数秒遅れて実機の動作が止まった (12/03)。ロボットのトピックは
+       ロボットの上で tools/robot_perception/record.sh (~/aero_perception/record.sh)
+       で録る。
   -->
 
   <!-- 保存先 (rosbag record -o の接頭辞。末尾に日時が付く)。
@@ -33,6 +42,10 @@
   <arg name="extra_topics" default="" />
   <!-- run_camera_pipeline_test.py のノード名 (~detections 等の名前空間) -->
   <arg name="pipeline_node" default="/run_camera_pipeline_test" />
+  <!-- 細い回線: PC のノードの出力とロボットの検出結果だけを録る (上の説明) -->
+  <arg name="remote" default="false" />
+  <!-- remote:=true のときのロボットの robot_perception_node.py のノード名 -->
+  <arg name="remote_node" default="/robot_perception" />
 
   <!-- 画像 (骨格検出・差し出し判定) -->
   <arg name="image_topics"
@@ -101,7 +114,14 @@
   <arg name="compressed_topics" value="" unless="$(arg save_images)" />
 
   <node pkg="rosbag" type="record" name="record_camera_pipeline" output="screen"
+        unless="$(arg remote)"
         args="-o $(arg prefix) --buffsize=2048
               $(arg camera_topics) $(arg pipeline_topics) $(arg robot_topics)
               $(arg exec_topics) $(arg compressed_topics) $(arg extra_topics)" />
+  <node pkg="rosbag" type="record" name="record_camera_pipeline" output="screen"
+        if="$(arg remote)"
+        args="-o $(arg prefix) --buffsize=2048
+              $(arg pipeline_topics)
+              $(arg remote_node)/frames $(arg remote_node)/control
+              $(arg extra_topics)" />
 </launch>
