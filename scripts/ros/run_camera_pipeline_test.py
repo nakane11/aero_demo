@@ -133,7 +133,15 @@ INITIAL_POSE_AXIS_RADIUS = 0.008
 
 DEFAULT_PLAYBACK_FPS = 40.0  # [waypoint/秒]
 
-ARM_INITIAL_POSE_MOVE_TIME = 10  # [秒] ARM 時に初期姿勢へ戻す時間
+# ARM 時に初期姿勢へ戻す時間は、最も大きく動く関節の角度を ARM_INITIAL_POSE_SPEED_DEG
+# で割った時間 (ARM_INITIAL_POSE_MIN_TIME〜ARM_INITIAL_POSE_MAX_TIME)。以前は常に
+# 10 秒で、初期姿勢の近くにいても 10 秒首の追従が止まった (12/03 実機)。
+# 15 deg/s は 10 秒で 150 度 (腕を下ろした姿勢などから戻す大きな動きでも以前並み)。
+# どの関節も ARM_INITIAL_POSE_SKIP_DEG 未満なら動かさない。
+ARM_INITIAL_POSE_SPEED_DEG = 15.0  # [deg/s]
+ARM_INITIAL_POSE_MIN_TIME = 1.0  # [秒]
+ARM_INITIAL_POSE_MAX_TIME = 10.0  # [秒]
+ARM_INITIAL_POSE_SKIP_DEG = 1.0  # [deg]
 # うなずきで下げる首ピッチ角 [deg] (neck_p_joint 既定 25 度から)。
 HEAD_NOD_PITCH_DEG = 40.0
 HEAD_NOD_MOVE_TIME = 0.5  # [秒] 下げる・戻すそれぞれの時間の下限
@@ -4134,11 +4142,22 @@ class HandshakePipelineNode(object):
             if joint.name in name_to_initial_angle:
                 joint.joint_angle(name_to_initial_angle[joint.name])
         target_av = self.real_robot.angle_vector()
+        max_delta_deg = float(np.rad2deg(np.max(np.abs(
+            self.ri.sub_angle_vector(target_av, current_av)))))
+        if max_delta_deg < ARM_INITIAL_POSE_SKIP_DEG:
+            print('[ARM] 腕・首はすでに初期姿勢です (最大 {:.1f}deg)。'.format(
+                max_delta_deg))
+            return
         move_time, = self._limited_time_list(
-            [target_av], None, [ARM_INITIAL_POSE_MOVE_TIME])
+            [target_av], None,
+            [float(np.clip(max_delta_deg / ARM_INITIAL_POSE_SPEED_DEG,
+                           ARM_INITIAL_POSE_MIN_TIME,
+                           ARM_INITIAL_POSE_MAX_TIME))],
+            start_av=current_av)
         self.ri.angle_vector(target_av, move_time)
         self.ri.wait_interpolation()
-        print('[ARM] 腕・首を初期姿勢に戻しました。')
+        print('[ARM] 腕・首を初期姿勢に戻しました (最大 {:.0f}deg、{:.1f} 秒)。'.format(
+            max_delta_deg, move_time))
 
     def _nod_head(self, look_at=None):
         """首を ``HEAD_NOD_PITCH_DEG`` まで下げて初期角度に戻す。終わったら (失敗しても)
