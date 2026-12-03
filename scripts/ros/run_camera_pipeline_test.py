@@ -186,6 +186,10 @@ SPEECH_TIMEOUT_FAIL_TEXT = ('ごめんなさい、考えるのに時間がかか
 # 見えなければ首ヨーを 0 -> ±HEAD_SCAN_YAW_DEG と往復して探す (端・中央で止まり
 # 首ピッチを変えて下も見る)。
 HEAD_TRACK_PERIOD = 0.2  # [秒] 首の指令を見直す周期
+# 首の追従は ri.angle_vector() (呼んだ時刻より新しい /joint_states を最長 3 秒待つ)
+# ではなく、最後に届いた /joint_states を使う。細い回線では届くのが 0.1〜2 秒遅れ、
+# 待つたびに首の指令が止まった (12/03 実機)。これより古ければ (届いていない) 送らない。
+HEAD_JOINT_STATES_MAX_AGE = 1.0  # [秒]
 HEAD_TRACK_TARGET_JOINTS = ('Neck', 'RShoulder', 'LShoulder', 'RHip', 'LHip')
 # 光軸と体幹のずれがこれ未満なら動かさない (カメラ揺れ防止)。
 HEAD_TRACK_DEADBAND_DEG = 8.0
@@ -2068,6 +2072,7 @@ class HandshakePipelineNode(object):
         # と、画面の原点にする odom <- base_link (差し出し手が決まった時点。
         # それまでは None で、今の台車を原点にする)。
         self._real_joint_angles = None
+        self._real_joint_time = None  # 最後に /joint_states が届いた時刻 (PC の時計)
         self._real_pose_ref = None
         self._viewer_camera_sent = None   # 最後に送った画像 (同じなら送らない)
         self._viewer_camera_time = 0.0
@@ -2467,6 +2472,24 @@ class HandshakePipelineNode(object):
             else:
                 # 一部の関節だけのメッセージでも他の関節を消さない。
                 self._real_joint_angles.update(angles)
+            self._real_joint_time = time.time()
+
+    def _latest_real_angle_vector(self, base_av):
+        """最後に届いた /joint_states の関節角を ``self.real_robot.joint_list`` の
+        順に並べる (載っていない関節は ``base_av`` の値)。届いてから
+        ``HEAD_JOINT_STATES_MAX_AGE`` 秒より古ければ None。``ri.angle_vector()`` と
+        違い新しい値を待たない。"""
+        with self._lock:
+            angles = (None if self._real_joint_angles is None
+                      else dict(self._real_joint_angles))
+            received = self._real_joint_time
+        if angles is None or time.time() - received > HEAD_JOINT_STATES_MAX_AGE:
+            return None
+        av = np.array(base_av, dtype=np.float64)
+        for i, joint in enumerate(self.real_robot.joint_list):
+            if joint.name in angles:
+                av[i] = angles[joint.name]
+        return av
 
     def _on_frame(self, color_msg, depth_msg):
         if self._busy:
@@ -4472,6 +4495,7 @@ class HandshakePipelineNode(object):
         scan_index = 0
         scan_step_end_time = 0.0  # 今の向きで止まり終える時刻
         last_command = None  # 直近に送った追従の (首ヨー, 首ピッチ) [rad]
+        base_av = None  # /joint_states に載らない関節の値 (最初に 1 回だけ待って取る)
         while not rospy.is_shutdown():
             time.sleep(HEAD_TRACK_PERIOD)
             try:
@@ -4491,8 +4515,16 @@ class HandshakePipelineNode(object):
                         seen = self._head_person_seen
                         hand_seen = self._head_hand_seen
                     now = time.time()
-                    current_av = np.asarray(
-                        self.ri.angle_vector(), dtype=np.float64)
+                    if base_av is None:
+                        base_av = np.asarray(self.ri.angle_vector(),
+                                             dtype=np.float64)
+                    current_av = self._latest_real_angle_vector(base_av)
+                    if current_av is None:
+                        rospy.logwarn_throttle(
+                            5.0, '[head] /joint_states が {:.0f} 秒以上届いて'
+                            'いないので首を動かしません。'.format(
+                                HEAD_JOINT_STATES_MAX_AGE))
+                        continue
                     for joint, index in body_joints:
                         joint.joint_angle(current_av[index])
                     target_av = current_av.copy()
@@ -4613,7 +4645,8 @@ class HandshakePipelineNode(object):
                         - current_av[[neck_y_index, neck_p_index]])))
                     time_list = self._limited_time_list(
                         [target_av], None,
-                        [max(HEAD_TRACK_MIN_MOVE_TIME, delta / speed)])
+                        [max(HEAD_TRACK_MIN_MOVE_TIME, delta / speed)],
+                        start_av=current_av)
                     self.ri.angle_vector_sequence(
                         [target_av], time_list,
                         controller_type='head_controller')
