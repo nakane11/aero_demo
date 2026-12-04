@@ -509,6 +509,8 @@ SLOW_HOVER_CATCHUP = 0.8
 RESOLVE_MAX_LATERAL_LOSS = 0.05
 # ノードの準備の終わりで、別プロセス (裏の計画) の準備を待つ上限 [秒]。
 WORKER_WARMUP_TIMEOUT = 60.0
+# 別プロセス (裏の計画) が立ち上げ直後に横並び移動のバッチ IK を準備する腕の順。
+WORKER_WARMUP_ARMS = ('l', 'r')
 
 # 最後まで押し込める候補が無いとき、押し込みを行けるところまで進めて人の手を
 # 待つ (最終目標までの残りが spik.PARTIAL_PRESS_MAX_REMAINING 以内の候補、待つ
@@ -883,6 +885,16 @@ def _optimizer_warmup_child():
     qprof.dump()  # multiprocessing の子は atexit を通らない
 
 
+def _spawn_optimizer_warmup():
+    """軌道最適化の準備の別プロセス (``_optimizer_warmup_child``) を立ち上げ、
+    ``(process, 立ち上げた時刻)`` を返す。"""
+    process = multiprocessing.get_context('spawn').Process(
+        target=_optimizer_warmup_child, name='optimizer-warmup', daemon=True)
+    t0 = time.time()
+    process.start()
+    return process, t0
+
+
 # 軌道最適化の準備の子プロセスは hover の IK を解かず、前の起動で同じ子が解いた押し込み
 # 姿勢 (handshake) をファイルから読む。軌道最適化の形は姿勢に依らないので、姿勢は
 # 永続キャッシュを温めるための入力にすぎない。鍵 (scripts と src/aero_demo のコード・
@@ -995,13 +1007,13 @@ def _transition_worker_main(conn, stop):
     本体 (spawn)。実機ノードのスレッドで解くと GIL の取り合いで 2〜3 倍
     遅くなるため。
 
-    受けるもの (``conn``): ('warmup', robot_arm, hand, angle_vector)、
+    立ち上げたらすぐ左右の腕の横並び移動のバッチ IK を準備し (本体を待たない)、
+    腕ごとに ('warmed', 秒) を返す。その後に受けるもの (``conn``):
     ('job', job_id, job)、('quit',)。``job['kind']`` が 'resolve' なら
     押し込み後の姿勢からの解き直し (``_resolve_transition``)、それ以外は
-    裏の計画 (寄せ)。返すもの: ('warmed', 秒)、
-    ('refine', job_id, transition)、('stopped', job_id)、
-    ('error', job_id, 説明)。``stop`` (multiprocessing.Event) が立つと今の
-    計算を打ち切る (次の job で下ろす)。
+    裏の計画 (寄せ)。返すもの: ('refine', job_id, transition)、
+    ('stopped', job_id)、('error', job_id, 説明)。``stop``
+    (multiprocessing.Event) が立つと今の計算を打ち切る (次の job で下ろす)。
     """
     # 寄せ用の別モデルは作らず robot を使う。
     planner = HandshakePlanner(child=True)
@@ -1011,6 +1023,23 @@ def _transition_worker_main(conn, stop):
     # このプロセスの準備の後の状態を取り、計画ごとの始めに戻す (結果が前の
     # 計画の角度・リンクの座標の丸めの履歴によらないように)。
     initial_state = spik.robot_state(robot)
+    # 種は初期姿勢でよい (warmup_batch_ik は種の手先を目標にするので必ず解ける)。
+    seed_av = robot.angle_vector().copy()
+    robot_arm_to_hand = {arm: hand
+                         for hand, arm in spik.DEFAULT_ROBOT_ARM.items()}
+    for robot_arm in WORKER_WARMUP_ARMS:
+        t0 = time.time()
+        state = np.random.get_state()
+        np.random.seed(HandshakePlanner._WARMUP_SEED)
+        try:
+            sbs.warmup_batch_ik(robot, robot_arm, robot_arm_to_hand[robot_arm],
+                                seed_av, planner.collision_pairs,
+                                planner.base_limits)
+        finally:
+            np.random.set_state(state)
+        spik.restore_robot_state(robot, initial_state)
+        conn.send(('warmed', time.time() - t0))
+    initial_state = spik.robot_state(robot)
     while True:
         try:
             message = conn.recv()
@@ -1019,21 +1048,6 @@ def _transition_worker_main(conn, stop):
         kind = message[0]
         if kind == 'quit':
             return
-        if kind == 'warmup':
-            _, robot_arm, hand, angle_vector = message
-            t0 = time.time()
-            state = np.random.get_state()
-            np.random.seed(HandshakePlanner._WARMUP_SEED)
-            try:
-                sbs.warmup_batch_ik(robot, robot_arm, hand, angle_vector,
-                                    planner.collision_pairs,
-                                    planner.base_limits)
-            finally:
-                np.random.set_state(state)
-            spik.restore_robot_state(robot, initial_state)
-            initial_state = spik.robot_state(robot)
-            conn.send(('warmed', time.time() - t0))
-            continue
         _, job_id, job = message
         stop.clear()
         spik.restore_robot_state(robot, initial_state)
@@ -1083,6 +1097,7 @@ class TransitionWorker(object):
         self._process = context.Process(
             target=_transition_worker_main, args=(child, self._stop),
             name='transition-worker', daemon=True)
+        self._start_time = time.time()
         self._process.start()
         child.close()
         self._cond = threading.Condition()
@@ -1091,8 +1106,7 @@ class TransitionWorker(object):
         self._running = None
         self._send_lock = threading.Lock()
         self.warmup_time = 0.0
-        self.warmed = 0          # 終わった準備 ('warmup') の数
-        self.warmup_requests = 0
+        self.warmed = 0          # 終わった準備 (腕ごとの 'warmed') の数
         threading.Thread(target=self._read, name='transition-worker-read',
                          daemon=True).start()
 
@@ -1113,7 +1127,8 @@ class TransitionWorker(object):
                     self.warmup_time += message[1]
                     self.warmed += 1
                     log_debug('[warmup] 別プロセス: 横並び移動のバッチ IK '
-                              '{:.1f} 秒'.format(message[1]))
+                              '{:.1f} 秒 (立ち上げから {:.1f} 秒)'.format(
+                                  message[1], time.time() - self._start_time))
                 else:
                     # refine・stopped・error はどれも job の最後。
                     self._results[message[1]] = message
@@ -1125,17 +1140,13 @@ class TransitionWorker(object):
         with self._send_lock:
             self._conn.send(message)
 
-    def warmup(self, robot_arm, hand, angle_vector):
-        self.warmup_requests += 1
-        self._send(('warmup', robot_arm, hand,
-                    np.asarray(angle_vector, dtype=np.float64)))
-
     def wait_warmup(self, timeout):
-        """頼んだ準備が全部終わるまで待つ (終わっていれば True)。最初の人の
-        計画と CPU を取り合わないように、ノードの準備の終わりで待つ。"""
+        """立ち上げ直後の準備 (``WORKER_WARMUP_ARMS``) が全部終わるまで待つ
+        (終わっていれば True)。最初の人の計画と CPU を取り合わないように、
+        ノードの準備の終わりで待つ。"""
         deadline = time.time() + timeout
         with self._cond:
-            while self.warmed < self.warmup_requests:
+            while self.warmed < len(WORKER_WARMUP_ARMS):
                 if None in self._results or time.time() >= deadline:
                     return False
                 self._cond.wait(0.1)
@@ -1234,10 +1245,23 @@ class HandshakePlanner(object):
                 None if self.collision_pairs is None
                 else spik.load_collision_pairs(pairs_path, self.refine_robot))
 
-    def start_worker(self):
-        """裏の計画 (寄せ) を解く別プロセスを始める。``warmup`` より前に呼ぶ
-        (横並び移動のバッチ IK の準備を別プロセスへ頼むため)。"""
-        self.worker = TransitionWorker()
+    @staticmethod
+    def start_background(background_optimizer):
+        """別プロセス (裏の計画の ``TransitionWorker`` と、
+        ``background_optimizer`` なら軌道最適化の準備の子) を立ち上げて
+        dict(worker=, optimizer=) を返す。どちらも立ち上げに約 7 秒かかるので、
+        ノードは骨格推定・計画用のモデルを作る前に呼び、戻り値を
+        ``start_worker``・``warmup`` に渡す。"""
+        return dict(
+            worker=TransitionWorker(),
+            optimizer=_spawn_optimizer_warmup() if background_optimizer else None)
+
+    def start_worker(self, worker=None):
+        """裏の計画 (寄せ) を解く別プロセスを使う。``worker`` は
+        ``start_background`` で立ち上げたもの (None ならここで立ち上げる)。
+        ``warmup`` より前に呼ぶ (別プロセスがあれば本体は横並び移動の
+        バッチ IK を準備しない)。"""
+        self.worker = worker if worker is not None else TransitionWorker()
         print('[transition] 裏の計画 (寄せ) を別プロセスで解きます。')
 
     def _worker_ok(self):
@@ -1267,13 +1291,18 @@ class HandshakePlanner(object):
         pairs = spik.build_verification_pairs_for_model(robot)
         return robot, pairs
 
-    def warmup(self, background_optimizer=False):
+    def warmup(self, background_optimizer=False, optimizer=None):
         """左右の腕で IK と軌道最適化をダミー目標で解き、JAX のトレース・
         コンパイルを済ませる。
 
         ``plan`` と引数を完全に一致させること (違うとキャッシュミス)。
         ``background_optimizer`` なら軌道最適化は別プロセス
         (``_optimizer_warmup_child``) で行い、最適化が要る計画だけが完了を待つ。
+        ``optimizer`` は ``start_background`` で立ち上げ済みのその子 (None なら
+        ここで立ち上げる)。
+        裏の計画の別プロセスがあれば、本体のモデルでは横並び移動を解かないので
+        横並び移動のバッチ IK は本体では準備せず、別プロセス (立ち上げ直後に
+        自分で準備する) を待つだけにする。
         子 (``child``) は横並び移動のバッチ IK を準備せず、軌道最適化の入力の
         押し込み姿勢を保存したファイルから読み (あれば hover の IK を解かない)、
         完了の行を本体の「[warmup] 完了しました」と別の文言にする (再生・起動の
@@ -1282,7 +1311,7 @@ class HandshakePlanner(object):
         random_state = np.random.get_state()
         np.random.seed(self._WARMUP_SEED)
         try:
-            self._warmup_body(background_optimizer)
+            self._warmup_body(background_optimizer, optimizer)
         finally:
             np.random.set_state(random_state)
 
@@ -1318,15 +1347,13 @@ class HandshakePlanner(object):
         log_debug('[warmup] {}腕: 軌道最適化 {:.1f} 秒'.format(
             label, time.time() - t0))
 
-    def _start_optimizer_warmup_process(self):
-        """軌道最適化の準備を別プロセスで始め、終わったら ``self.solver`` の待ちを
-        解く監視スレッドを立てる (失敗でも解く)。"""
-        process = multiprocessing.get_context('spawn').Process(
-            target=_optimizer_warmup_child,
-            name='optimizer-warmup', daemon=True)
+    def _start_optimizer_warmup_process(self, optimizer=None):
+        """軌道最適化の準備の別プロセス (``optimizer`` = 立ち上げ済みの
+        ``(process, 立ち上げた時刻)``、None ならここで立ち上げる) が終わったら
+        ``self.solver`` の待ちを解く監視スレッドを立てる (失敗でも解く)。"""
         self.solver.set_pending()
-        t0 = time.time()
-        process.start()
+        process, t0 = (optimizer if optimizer is not None
+                       else _spawn_optimizer_warmup())
 
         def watch():
             process.join()
@@ -1343,15 +1370,20 @@ class HandshakePlanner(object):
                          daemon=True).start()
         self._optimizer_process = process
 
-    def _warmup_body(self, background_optimizer=False):
+    def _warmup_body(self, background_optimizer=False, optimizer=None):
         """``warmup`` の本体 (乱数固定は呼び出し側が行う)。"""
         child = self.child
+        # 裏の計画の別プロセスがあれば、横並び移動はそこでだけ解く (本体の
+        # self.robot では解かず、別プロセスが落ちたときの代わりの
+        # refine_robot はもともと準備しない) ので、本体では準備しない。
+        wait_worker = not child and self._worker_ok()
+        own_batch_ik = not child and not wait_worker
         print('[warmup] 左右の腕の IK・軌道最適化トレースを事前に実行して '
               'います (数秒~数十秒かかります)...')
         warmup_t0 = time.time()
         self._optimizer_process = None
         if background_optimizer:
-            self._start_optimizer_warmup_process()
+            self._start_optimizer_warmup_process(optimizer)
         collision_obstacles = (
             [] if self.collision_pairs is None
             else spik.human_body_obstacles({}))
@@ -1401,19 +1433,15 @@ class HandshakePlanner(object):
                 self._optimizer_warmup_job(
                     self.robot, self.motion_verification_pairs, robot_arm,
                     label, handshake, warmup_human_xy, self.solver)
-            if not child:
+            if own_batch_ik:
                 # 横並び移動のバッチ IK (回転の拘束が違い別にコンパイルされる)。
                 t0 = time.time()
                 sbs.warmup_batch_ik(
                     self.robot, robot_arm, hand, angle_vector,
                     self.collision_pairs, self.base_limits)
-                if self._worker_ok():
-                    # 別プロセスが自分のモデルで準備する (待たない)。
-                    self.worker.warmup(robot_arm, hand, angle_vector)
-                else:
-                    sbs.warmup_batch_ik(
-                        self.refine_robot, robot_arm, hand, angle_vector,
-                        self.refine_collision_pairs, self.base_limits)
+                sbs.warmup_batch_ik(
+                    self.refine_robot, robot_arm, hand, angle_vector,
+                    self.refine_collision_pairs, self.base_limits)
                 log_debug('[warmup] {}腕: 横並び移動のバッチ IK {:.1f} 秒'
                           .format(label, time.time() - t0))
         # 計画ごとにこの状態へ戻す (結果が前の試行の角度・リンクの座標の丸めの
@@ -1425,7 +1453,7 @@ class HandshakePlanner(object):
             print('[warmup] (子プロセス) 軌道最適化のトレース・コンパイルが'
                   '済みました ({:.1f} 秒)。'.format(time.time() - warmup_t0))
             return
-        if self._worker_ok():
+        if wait_worker:
             t0 = time.time()
             ok = self.worker.wait_warmup(WORKER_WARMUP_TIMEOUT)
             log_debug('[warmup] 別プロセスの準備を {:.1f} 秒待ちました ({}、'
@@ -1831,6 +1859,11 @@ class HandshakePipelineNode(object):
 
     def __init__(self, args):
         self.args = args
+        # 別プロセス (裏の計画・軌道最適化の準備) は立ち上げに約 7 秒かかるので、
+        # 骨格推定・計画用のモデルを作る前に始める (スレッドで解くと GIL の
+        # 取り合いで 2〜3 倍遅い。別プロセスが落ちたらスレッドで解く)。
+        background = HandshakePlanner.start_background(
+            args.background_optimizer_warmup)
         # --no-save-images (知らない人の試行) と、カメラ画像が PC に届かない
         # --remote-perception のときは画像を保存しない (検出結果は ~detections と
         # record.json に残す)。--remote-perception のときは /scan もロボットが
@@ -2008,11 +2041,10 @@ class HandshakePipelineNode(object):
         self._viewer_camera_time = 0.0
         self._activity_panel_content = None
 
-        # 裏の計画を別プロセスで解く (スレッドで解くと GIL の取り合いで 2〜3 倍
-        # 遅い。別プロセスが落ちたらスレッドで解く)。
-        self.planner.start_worker()
+        self.planner.start_worker(background['worker'])
         self.planner.warmup(
-            background_optimizer=args.background_optimizer_warmup)
+            background_optimizer=args.background_optimizer_warmup,
+            optimizer=background['optimizer'])
 
         # 実機接続は --auto-execute によらず試みる (失敗しても viewer として続行)。
         # 表示スレッドとの競合を避け、実機専用の robot_model を持つ。

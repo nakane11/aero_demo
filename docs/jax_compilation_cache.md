@@ -47,6 +47,15 @@ venv/jax バージョンで同じ形状の計算であればディスクキャ�
 計画だけその完了を待つ(`--no-background-optimizer-warmup` で同一プロセスの
 同期実行)。
 
+横並び移動はノードでは裏の計画の別プロセス (`TransitionWorker`) でだけ解く (本体の
+`self.robot` では解かない) ので、横並び移動のバッチ IK は本体では準備せず、別プロセスが
+立ち上げ直後に自分の初期姿勢を種に左右の腕で準備する (`warmup_batch_ik` は種の手先を
+目標にするので種は何でもよい)。コンパイル済みのソルバーはプロセスごと・ロボットのモデル
+ごと (`_batch_ik_collision_solver_cache`) なので、本体で準備しても別プロセスには効かない。
+別プロセス 2 つ (裏の計画・軌道最適化の準備) は立ち上げに約 7 秒かかるので、ノードは
+骨格推定・計画用のモデルを作る前に立ち上げる (`HandshakePlanner.start_background`)。
+本体の warmup は hover の IK (左右) をして、最後に裏の計画の別プロセスの準備を待つ。
+
 scikit-robot 側の `JaxlsSolver` はコンパイル済み問題を腕ごと
 (`collision_link_list` が l/r で異なる)に別々のキャッシュとして保持する。
 両腕を事前に warmup するので、以後 ARMED のたびに差し出し手の左右が
