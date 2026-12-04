@@ -836,9 +836,6 @@ class _DeferredSolver(object):
     def set_ready(self):
         self._ready.set()
 
-    def wait_ready(self, timeout=None):
-        return self._ready.wait(timeout)
-
     def solve(self, *args, **kwargs):
         if not self._ready.is_set():
             t0 = time.time()
@@ -1292,10 +1289,6 @@ class HandshakePlanner(object):
                               hover_pose_cache, child)
         finally:
             np.random.set_state(random_state)
-
-    def wait_optimizer_ready(self, timeout=None):
-        """軌道最適化の準備が終わるまで待つ (終わっていれば True)。"""
-        return self.solver.wait_ready(timeout)
 
     def _pin_warmup_fixed_joints(self, robot_arm, handshake):
         """軌道で動かさない関節 (差し出さない腕・頭など) の角度を IK の結果に
@@ -7836,7 +7829,7 @@ class HandshakePipelineNode(object):
         actual, source = odom_delta, 'odom'
         # 順につないだ照合を優先する。基準スキャンと一度に合わせる照合は、
         # 大きく動いた後に人が多いと、odom のずれから間違った位置へ収束した
-        # まま品質の判定を通ることがある (tools/eval_scan_chain_crowd.py)。
+        # まま品質の判定を通ることがある。
         # ただし順につないだ照合が途中のスキャンを続けて odom の予測で埋めて
         # いれば (速く回っている間に照合が落ちたなど)、その間の odom のずれ
         # (回転中は実機より先行する) が残っているので、一度に合わせる照合が

@@ -31,16 +31,6 @@ from aero_demo import people_pose_types  # noqa: E402
 from aero_demo import smpl_body  # noqa: E402
 from aero_demo import vector_utils  # noqa: E402
 
-# MediaPipe と同じ関節名 (people_pose_types.INDEX2LIMBNAME, 'Bkg' を除く)。
-BODY_JOINT_NAMES = [
-    'Nose', 'Neck', 'RShoulder', 'LShoulder', 'RElbow', 'LElbow',
-    'RWrist', 'LWrist', 'RHip', 'LHip', 'RKnee', 'LKnee',
-    'RAnkle', 'LAnkle', 'REye', 'LEye', 'REar', 'LEar',
-]
-
-HAND_JOINT_NAMES = ['{}Hand{}'.format(side, i)
-                    for side in ('R', 'L') for i in range(21)]
-
 HAND_LOCAL = people_pose_types.HAND_LOCAL_LANDMARKS
 
 # 手の長さ / 身長。

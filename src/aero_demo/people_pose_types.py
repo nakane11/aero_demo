@@ -7,19 +7,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
-# 身体関節の接続 (INDEX2LIMBNAME の 1 始まり index)
-LIMB_SEQUENCE = [[2, 1], [1, 16], [1, 15], [6, 18], [3, 17],
-                 [2, 3], [2, 6], [3, 4], [4, 5], [6, 7],
-                 [7, 8], [2, 9], [9, 10], [10, 11], [2, 12],
-                 [12, 13], [13, 14], [15, 17], [16, 18]]
-
 INDEX2LIMBNAME = ["Nose", "Neck", "RShoulder", "RElbow", "RWrist",
                   "LShoulder", "LElbow", "LWrist", "RHip", "RKnee",
                   "RAnkle", "LHip", "LKnee", "LAnkle", "REye",
                   "LEye", "REar", "LEar", "Bkg"]
-
-INDEX2HANDNAME = ["RHand{}".format(i) for i in range(21)] + \
-                 ["LHand{}".format(i) for i in range(21)]
 
 # 手の関節の接続 (0 wrist, 1-4 thumb, 5-8 index, 9-12 middle, 13-16 ring,
 # 17-20 pinky)。近位 -> 遠位の順。

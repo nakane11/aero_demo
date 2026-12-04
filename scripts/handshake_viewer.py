@@ -121,9 +121,6 @@ MARKER_STYLES = {
 }
 # 次の目標のラベルの大きさ (画面上の文字の倍率)。
 NEXT_LABEL_SCALE = 2.0
-# 実機ノードの状態のうち、台車・腕が経路の上を動いているもの。
-MOVING_STAGES = {stages.STAGE_LEAD_IN[0], stages.STAGE_SPIRAL[0],
-                 stages.STAGE_PRESS_IN[0], stages.STAGE_TRANSITION[0]}
 
 
 class Plan(object):

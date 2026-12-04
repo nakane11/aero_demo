@@ -245,7 +245,6 @@ APPROACH_STOP_LATERAL = 0.75
 # 0.1 m ずつ遠くして試す。
 APPROACH_TARGET_LATERAL = 0.6
 APPROACH_WINDOW_COUNT = 5
-APPROACH_STEP = 0.04  # 台車の 1 waypoint あたりの移動 [m] (直線寄せ)
 APPROACH_MIN_GAIN = 0.03  # これ未満しか寄れないなら寄せない [m]
 APPROACH_MAX_GOAL_TRIES = 6
 # 寄せの移動先を、試す窓をすべて合わせた範囲の 1 回のバッチ IK で解き、
@@ -404,7 +403,6 @@ def comfort_total(joints, hand, palm_pos, hand_rot, elbow=None, wrist=None,
     if entry is None or entry[0] is not joints:
         p = {k: np.asarray(v, dtype=np.float64).reshape(-1)
              for k, v in ht.person_values(joints, hand).items()}
-        p['palm_active'] = np.ones(1)
         if len(_COMFORT_PERSON) > 256:
             _COMFORT_PERSON.clear()
         entry = (joints, p, ht.constants())

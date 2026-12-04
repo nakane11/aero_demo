@@ -1495,67 +1495,6 @@ def human_obstacle_names():
     return names
 
 
-def segment_points_distance(p0, p1, points):
-    """線分 ``p0``-``p1`` と各点 ``points`` (N, 3) の最短距離 (N,)。"""
-    p0 = np.asarray(p0, dtype=np.float64)
-    p1 = np.asarray(p1, dtype=np.float64)
-    d = p1 - p0
-    denom = float(np.dot(d, d))
-    if denom < 1e-12:
-        t = np.zeros(len(points))
-    else:
-        t = np.clip((points - p0) @ d / denom, 0.0, 1.0)
-    closest = p0 + t[:, np.newaxis] * d
-    return np.linalg.norm(points - closest, axis=1)
-
-
-def human_capsules(joint_positions):
-    """``human_body_obstacles`` と同じ順序のカプセル (p0, p1, 半径) のリストと名前のリストを返す。"""
-    joint_positions = _fill_missing_joints_straight_down(joint_positions)
-    caps = []
-    names = []
-    dummy = np.array([DUMMY_OBSTACLE_DISTANCE] * 3)
-    for name_a, name_b, default_radius in HUMAN_COLLISION_SEGMENTS:
-        if name_a in joint_positions and name_b in joint_positions:
-            p0 = np.asarray(joint_positions[name_a], dtype=np.float64)
-            p1 = np.asarray(joint_positions[name_b], dtype=np.float64)
-            radius = _torso_segment_radius(
-                name_a, name_b, default_radius, joint_positions)
-        else:
-            p0 = p1 = dummy
-            radius = default_radius
-        caps.append((p0, p1, radius))
-        names.append('{}-{}'.format(name_a, name_b))
-    for side in ('R', 'L'):
-        palm_names = ['{}Hand{}'.format(side, idx)
-                     for idx in HAND_PALM_LANDMARKS]
-        available = [joint_positions[name] for name in palm_names
-                    if name in joint_positions]
-        if len(available) >= PALM_OBSTACLE_MIN_POINTS:
-            center = np.mean(available, axis=0)
-        else:
-            center = dummy
-        caps.append((center, center, HAND_PALM_RADIUS))
-        names.append('{}_palm'.format(side))
-        for (base_idx, tip_idx), label in zip(
-                HAND_FINGER_LANDMARKS, HAND_FINGER_LABELS):
-            base_name = '{}Hand{}'.format(side, base_idx)
-            tip_name = '{}Hand{}'.format(side, tip_idx)
-            if base_name in joint_positions and tip_name in joint_positions:
-                p0 = np.asarray(joint_positions[base_name], dtype=np.float64)
-                p1 = np.asarray(joint_positions[tip_name], dtype=np.float64)
-            else:
-                p0 = p1 = dummy
-            caps.append((p0, p1, HAND_FINGER_RADIUS))
-            names.append('{}_{}'.format(side, label))
-    for side, segment in zip(HUMAN_FOOT_SIDES,
-                             human_foot_segments(joint_positions)):
-        caps.append((dummy, dummy, FOOT_RADIUS) if segment is None
-                    else segment)
-        names.append('{}Foot'.format(side))
-    return caps, names
-
-
 # 事後検証で許す自己干渉の貫通深さ [m] (人体との組は距離で見る)。
 DEFAULT_COLLISION_VERIFY_TOLERANCE = 0.0  # [m]
 
