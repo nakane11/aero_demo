@@ -78,7 +78,6 @@ from aero_demo.handshake_stages import (  # noqa: E402
     STAGE_BASE_CORRECTION, STAGE_DONE, STAGE_ERROR, STAGE_GRASP,
     STAGE_HOVER_SETTLE, STAGE_IDLE, STAGE_INITIAL_POSE, STAGE_LEAD_IN,
     STAGE_NOD_WAIT, STAGE_PARTIAL_WAIT, STAGE_PLAN_APPROACH, STAGE_PLAN_IK,
-    STAGE_PLAN_TRANSITION,
     STAGE_PRESS_IN, STAGE_PRESS_REFINE, STAGE_RELEASE_BACK, STAGE_RESULT,
     STAGE_SPIRAL,
     STAGE_STARTING, STAGE_TRANSITION, STAGE_TRANSITION_WAIT,
@@ -878,9 +877,9 @@ def _optimizer_warmup_child():
     書くだけでよい。GIL 回避のため別プロセス。"""
     import qprof
     qprof.install()  # MFIX_QPROF のときだけ (無ければ何もしない)
-    planner = HandshakePlanner(side_by_side_approach='sync')
+    planner = HandshakePlanner(child=True)
     phm.arms_down_angles(planner.robot, planner.robot.joint_list)
-    planner.warmup(batch_ik=False, hover_pose_cache=True, child=True)
+    planner.warmup()
     qprof.dump()  # multiprocessing の子は atexit を通らない
 
 
@@ -1005,7 +1004,7 @@ def _transition_worker_main(conn, stop):
     計算を打ち切る (次の job で下ろす)。
     """
     # 寄せ用の別モデルは作らず robot を使う。
-    planner = HandshakePlanner(side_by_side_approach='sync')
+    planner = HandshakePlanner(child=True)
     robot = planner.robot
     spik.attach_camera_optical_coords(robot)
     phm.arms_down_angles(robot, robot.joint_list)
@@ -1143,7 +1142,7 @@ class TransitionWorker(object):
         return True
 
     def submit(self, job):
-        """``job`` (``HandshakePlanner.plan`` の ``transition_refine``) を頼み、
+        """``job`` (横並び移動の寄せ・接近中の計画・解き直しの仕事) を頼み、
         番号を返す。前に頼んだ計算が動いていれば止める。"""
         with self._cond:
             self._next_id += 1
@@ -1197,10 +1196,10 @@ class HandshakePlanner(object):
     # ウォームアップ中だけ固定する numpy の乱数シード。
     _WARMUP_SEED = 0
 
-    def __init__(self, side_by_side_approach='background'):
-        # 横並び後の寄せの計画: 'background' (動かす前に横並びまでの解を確保し、
-        # 寄せは動作中に裏で解く) か 'sync' (全部動かす前に解く。別プロセスの子)。
-        self.side_by_side_approach = side_by_side_approach
+    def __init__(self, child=False):
+        # 別プロセスの子 (裏の計画・軌道最適化の準備) 用: 寄せ用の別モデルを
+        # 作らず (plan は使えない)、warmup は軌道最適化だけを準備する。
+        self.child = child
         # plan の各計算の開始時に説明文で呼ぶ (画面の状態表示用) or None。
         self.on_stage = None
         self.robot, self.verification_pairs = self._build_robot_and_pairs()
@@ -1228,7 +1227,7 @@ class HandshakePlanner(object):
         # 寄せ用の別モデル (IK で姿勢を書き換えるので共有できない)。別プロセス
         # が終了したときの代わりにも使う。
         self.refine_robot = None
-        if self.side_by_side_approach == 'background':
+        if not child:
             self.refine_robot, self.refine_verification_pairs = \
                 self._build_robot_and_pairs()
             self.refine_collision_pairs = (
@@ -1236,11 +1235,8 @@ class HandshakePlanner(object):
                 else spik.load_collision_pairs(pairs_path, self.refine_robot))
 
     def start_worker(self):
-        """裏の計画 (寄せ) を解く別プロセスを始める
-        (``side_by_side_approach`` が 'background' のときだけ)。``warmup``
-        より前に呼ぶ (横並び移動のバッチ IK の準備を別プロセスへ頼むため)。"""
-        if self.side_by_side_approach != 'background':
-            return
+        """裏の計画 (寄せ) を解く別プロセスを始める。``warmup`` より前に呼ぶ
+        (横並び移動のバッチ IK の準備を別プロセスへ頼むため)。"""
         self.worker = TransitionWorker()
         print('[transition] 裏の計画 (寄せ) を別プロセスで解きます。')
 
@@ -1271,25 +1267,22 @@ class HandshakePlanner(object):
         pairs = spik.build_verification_pairs_for_model(robot)
         return robot, pairs
 
-    def warmup(self, background_optimizer=False, batch_ik=True,
-               hover_pose_cache=False, child=False):
+    def warmup(self, background_optimizer=False):
         """左右の腕で IK と軌道最適化をダミー目標で解き、JAX のトレース・
         コンパイルを済ませる。
 
         ``plan`` と引数を完全に一致させること (違うとキャッシュミス)。
         ``background_optimizer`` なら軌道最適化は別プロセス
         (``_optimizer_warmup_child``) で行い、最適化が要る計画だけが完了を待つ。
-        ``batch_ik=False`` は横並び移動のバッチ IK の準備を省く。
-        ``hover_pose_cache`` は軌道最適化の入力の押し込み姿勢を保存したファイル
-        から読み、あれば hover の IK を解かない (子プロセス用)。``child`` は
-        軌道最適化の準備の子プロセス: 完了の行を本体の「[warmup] 完了しました」と
-        別の文言にする (再生・起動の道具はその行で本体の完了を待つ)。
+        子 (``child``) は横並び移動のバッチ IK を準備せず、軌道最適化の入力の
+        押し込み姿勢を保存したファイルから読み (あれば hover の IK を解かない)、
+        完了の行を本体の「[warmup] 完了しました」と別の文言にする (再生・起動の
+        道具はその行で本体の完了を待つ)。
         """
         random_state = np.random.get_state()
         np.random.seed(self._WARMUP_SEED)
         try:
-            self._warmup_body(background_optimizer, batch_ik,
-                              hover_pose_cache, child)
+            self._warmup_body(background_optimizer)
         finally:
             np.random.set_state(random_state)
 
@@ -1350,10 +1343,9 @@ class HandshakePlanner(object):
                          daemon=True).start()
         self._optimizer_process = process
 
-    def _warmup_body(self, background_optimizer=False, batch_ik=True,
-                     hover_pose_cache=False, child=False):
+    def _warmup_body(self, background_optimizer=False):
         """``warmup`` の本体 (乱数固定は呼び出し側が行う)。"""
-        hover_pose_cache = hover_pose_cache and not batch_ik
+        child = self.child
         print('[warmup] 左右の腕の IK・軌道最適化トレースを事前に実行して '
               'います (数秒~数十秒かかります)...')
         warmup_t0 = time.time()
@@ -1369,8 +1361,7 @@ class HandshakePlanner(object):
         for robot_arm, label in (('l', '左'), ('r', '右')):
             hand = robot_arm_to_hand[robot_arm]
             t0 = time.time()
-            pose_path = (_warmup_pose_path(robot_arm)
-                         if hover_pose_cache else None)
+            pose_path = _warmup_pose_path(robot_arm) if child else None
             handshake = _load_warmup_pose(pose_path) if pose_path else None
             if handshake is not None:
                 # IK (skrobot の JaxBackend) がプロセスを倍精度にするのを
@@ -1410,7 +1401,7 @@ class HandshakePlanner(object):
                 self._optimizer_warmup_job(
                     self.robot, self.motion_verification_pairs, robot_arm,
                     label, handshake, warmup_human_xy, self.solver)
-            if batch_ik:
+            if not child:
                 # 横並び移動のバッチ IK (回転の拘束が違い別にコンパイルされる)。
                 t0 = time.time()
                 sbs.warmup_batch_ik(
@@ -1419,7 +1410,7 @@ class HandshakePlanner(object):
                 if self._worker_ok():
                     # 別プロセスが自分のモデルで準備する (待たない)。
                     self.worker.warmup(robot_arm, hand, angle_vector)
-                elif self.refine_robot is not None:
+                else:
                     sbs.warmup_batch_ik(
                         self.refine_robot, robot_arm, hand, angle_vector,
                         self.refine_collision_pairs, self.base_limits)
@@ -1434,7 +1425,7 @@ class HandshakePlanner(object):
             print('[warmup] (子プロセス) 軌道最適化のトレース・コンパイルが'
                   '済みました ({:.1f} 秒)。'.format(time.time() - warmup_t0))
             return
-        if self._worker_ok() and batch_ik:
+        if self._worker_ok():
             t0 = time.time()
             ok = self.worker.wait_warmup(WORKER_WARMUP_TIMEOUT)
             log_debug('[warmup] 別プロセスの準備を {:.1f} 秒待ちました ({}、'
@@ -1500,11 +1491,8 @@ class HandshakePlanner(object):
         collision_obstacles = (
             [] if self.collision_pairs is None
             else spik.human_body_obstacles(collision_joints))
-        refine_job = None
-        # 横並び移動 (寄せなし) を待たずに返し、接近の実行中に裏のロボット
-        # (refine_robot) で解く。裏のロボットが無ければ計画の中で解く。
-        early_approach = (self.refine_robot is not None
-                          and self.side_by_side_approach != 'sync')
+        # 横並び移動 (寄せなし) は待たずに返し、接近の実行中に別プロセス
+        # (落ちていれば裏のロボット refine_robot) で解く。
         early_job = None
 
         # 差し出し手の側・人の正面方向に合わせた台車の可動域。
@@ -1621,61 +1609,22 @@ class HandshakePlanner(object):
                     mark_timed_out(result, '接近の軌道')
             return result, motion, limits, x_margin
 
-        def plan_transition_for(result, motion):
-            """押し込み後に手を下ろしながら横並びになる区間 (実行可能な
-            ときだけ) を計画して ``motion['transition']`` に入れ、``(裏の計画
-            の仕事, 接近中に解く横並び移動の仕事)`` (無ければ None) を返す。
-            ``self.robot`` は IK の解の姿勢のままであること (横並び移動の計画は
-            その姿勢から始める)。"""
+        def early_transition_job(result, motion):
+            """押し込み後に手を下ろしながら横並びになる区間を接近の実行中に
+            解く仕事 (接近の軌道が通ったときだけ、無ければ None)。平行移動後の
+            座標系のまま渡す (result は untranslate で書き換わるので複製する)。"""
             if (motion is None or result.get('post_process') is None
                     or not motion_verified(motion)):
-                return None, None
-            transition = None
-            job = early = None
-            if early_approach:
-                # 実行を始めてから裏で解く (平行移動後の座標系のまま渡す。
-                # result は untranslate で書き換わるので複製する)。
-                early = dict(
-                    attempt=attempt, robot_arm=robot_arm,
-                    hand=offered_hand,
-                    post=copy.deepcopy(result['post_process']),
-                    turn_deg=result['turn_deg'],
-                    translated_joints=copy.deepcopy(translated_joints),
-                    collision_joints=copy.deepcopy(collision_joints),
-                    offset=offset)
-                print('[transition] 試行{}: 横並び移動は接近の実行中に解き'
-                      'ます。'.format(attempt))
-            else:
-                # background/off は寄せを解かず最初の解で止める (background
-                # は移動中に refine_transition で解く)。
-                self._stage(STAGE_PLAN_TRANSITION)
-                transition = sbs.plan_transition(
-                    self.robot, robot_arm, offered_hand,
-                    result['post_process'], result['turn_deg'],
-                    translated_joints, collision_joints,
-                    self.verification_pairs,
-                    self.collision_pairs, self.base_limits,
-                    approach=self.side_by_side_approach == 'sync',
-                    time_limit=(None if deadline is None
-                                else max(0.0, deadline - time.time())))
-            if transition is not None:
-                motion['transition'] = transition
-                if not transition['verified'] and transition.get('timed_out'):
-                    # 横並び移動 (確保の経路) が締め切りで切れた。
-                    mark_timed_out(result, '横並び移動')
-                if (self.refine_robot is not None
-                        and transition['verified']):
-                    # 平行移動後の座標系のまま渡す (untranslate は破壊的)。
-                    job = dict(
-                        attempt=attempt, robot_arm=robot_arm,
-                        hand=offered_hand,
-                        post=copy.deepcopy(result['post_process']),
-                        turn_deg=result['turn_deg'],
-                        translated_joints=copy.deepcopy(translated_joints),
-                        collision_joints=copy.deepcopy(collision_joints),
-                        secured=copy.deepcopy(transition), offset=offset)
-                log_transition_event(attempt, transition)
-            return job, early
+                return None
+            print('[transition] 試行{}: 横並び移動は接近の実行中に解き'
+                  'ます。'.format(attempt))
+            return dict(
+                attempt=attempt, robot_arm=robot_arm, hand=offered_hand,
+                post=copy.deepcopy(result['post_process']),
+                turn_deg=result['turn_deg'],
+                translated_joints=copy.deepcopy(translated_joints),
+                collision_joints=copy.deepcopy(collision_joints),
+                offset=offset)
 
         def approach_cos(result, motion):
             """接近とすべらせる向きの cos。計画用のロボット (``self.robot``) は
@@ -1689,13 +1638,11 @@ class HandshakePlanner(object):
                 result, translated_palm)
 
         def complete(motion):
-            # 横並び移動を接近の実行中に解くなら、接近まで通れば揃う。
-            return (motion is not None and motion_verified(motion)
-                    and (early_approach
-                         or (motion.get('transition') or {}).get('verified')))
+            # 横並び移動は接近の実行中に解くので、接近まで通れば揃う。
+            return motion is not None and motion_verified(motion)
 
         result, motion, person_base_limits, x_margin = ik_and_motion()
-        refine_job, early_job = plan_transition_for(result, motion)
+        early_job = early_transition_job(result, motion)
         cos = approach_cos(result, motion)
         if cos is not None:
             log_debug('[plan] 試行{}: 接近とすべらせる向きの cos {:+.2f} (向き '
@@ -1709,9 +1656,9 @@ class HandshakePlanner(object):
                 int(np.argmin([abs(d - result['turn_deg'])
                                for d in turn_degs]))})
             retry_cos = approach_cos(retry[0], retry[1])
-            retry_jobs = (None, None)
+            retry_job = None
             if retry_cos is not None and retry_cos >= nsp.REVERSE_APPROACH_COS:
-                retry_jobs = plan_transition_for(retry[0], retry[1])
+                retry_job = early_transition_job(retry[0], retry[1])
             adopted = (retry_cos is not None
                        and retry_cos >= nsp.REVERSE_APPROACH_COS
                        and (complete(retry[1]) or not complete(motion)))
@@ -1731,7 +1678,7 @@ class HandshakePlanner(object):
                 retry_turn_deg=retry[0].get('turn_deg'), adopted=adopted))
             if adopted:
                 result, motion, person_base_limits, x_margin = retry
-                refine_job, early_job = retry_jobs
+                early_job = retry_job
 
         placement = (spik.base_placement_metrics(
             translated_joints, result['base_position'], result['base_yaw'])
@@ -1777,7 +1724,7 @@ class HandshakePlanner(object):
         print('[plan] 試行{}: 計画全体 {:.1f} 秒。'.format(
             attempt, time.time() - plan_t0))
         return dict(result=result, motion=motion, robot_arm=robot_arm,
-                    transition_refine=refine_job, transition_early=early_job)
+                    transition_early=early_job)
 
     def plan_transition_early(self, job):
         """``plan`` が返した ``transition_early`` の横並び移動 (寄せなし) を裏の
@@ -1818,7 +1765,7 @@ class HandshakePlanner(object):
         return transition, refine_job
 
     def refine_transition(self, job, stop=None):
-        """``plan`` が返した ``transition_refine`` の横並び移動を、寄せ (段階 2) と
+        """``plan_transition_early`` が返した job の横並び移動を、寄せ (段階 2) と
         掌の向きで良くして解き、base_link 系に戻す (裏スレッド用。
         ``self.refine_robot`` のみ使う)。``stop`` (``threading.Event``) が立つと
         ``sbs.TransitionStopped`` を投げて打ち切る。
@@ -3423,9 +3370,6 @@ class HandshakePipelineNode(object):
                 pre_move['plan_failed'] = True
         result, motion = planned['result'], planned['motion']
         palm = palms[offered_hand]
-        if motion is not None and planned.get('transition_refine'):
-            self._start_transition_refine(planned['transition_refine'],
-                                          motion)
         if motion is not None and planned.get('transition_early'):
             self._start_early_transition(planned['transition_early'], motion)
 
@@ -3660,9 +3604,8 @@ class HandshakePipelineNode(object):
             if stop is not None:
                 # 間に合わなかった裏の計画は使わないので止める。
                 stop.set()
-            if self.planner.refine_robot is not None:
-                print('[execute] 裏の計画 (寄せ) が間に合わなかったため、確保'
-                      '済みの横並び移動で進めます。')
+            print('[execute] 裏の計画 (寄せ) が間に合わなかったため、確保'
+                  '済みの横並び移動で進めます。')
             self._record_executed_transition(motion, 'secured')
             return secured_waypoints
         if (not refined.get('verified')

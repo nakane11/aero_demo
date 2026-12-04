@@ -206,12 +206,10 @@ def resolve_transition_only(planner, data_dir, name):
         planner.robot, result['robot_arm'], result['offered_hand'], post,
         result['turn_deg'], translated_joints, collision_joints,
         planner.verification_pairs, planner.collision_pairs,
-        planner.base_limits,
-        approach=planner.side_by_side_approach == 'sync',
-        time_limit=time_limit)
+        planner.base_limits, approach=False, time_limit=time_limit)
     motion = dict(robot_arm=result['robot_arm'], waypoints=[],
                   transition=transition)
-    if planner.refine_robot is not None and transition['verified']:
+    if transition['verified']:
         # ノードが動作中に裏で解く計画 (寄せあり) も解き、ノードと同じ基準で
         # 実行する方を選ぶ (_refined_transition_waypoints)。
         refined = rcpt.sbs.refine_transition(
