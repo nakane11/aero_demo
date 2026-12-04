@@ -14,7 +14,7 @@
 段階:
   1. 差し出した手の検出 (掌の位置・法線、hover/押し込みの目標)
   2. 第 1 段: 干渉回避付きバッチ IK (台車の可動域、最適化で使う干渉ペア)
-  3. 事後検証: hover 姿勢 (人体から 6 cm、自己干渉の貫通)
+  3. 事後検証: hover 姿勢 (人体から 5 cm、自己干渉の貫通)
   4. 第 2 段: 押し込み姿勢 + 視線 (人体との判定なし)
   5. 接近軌道 (lead-in、接近開始位置の候補、螺旋、経路の検証 5 cm)
   6. 横並び移動 (移動先の可動域、下ろした人の腕、追加の干渉ペア)
@@ -970,7 +970,7 @@ class StageBuilder(object):
             if result is not None else '-'
         self_dist, self_pair = self.self_min_distance()
         stage = Stage(
-            '03_hover_verify', '3. 事後検証: hover 姿勢 (人体から 6 cm・手まわり 2 cm、自己干渉 0 mm)',
+            '03_hover_verify', '3. 事後検証: hover 姿勢 (人体から 5 cm・手まわり 2 cm、自己干渉 0 mm)',
             ['収束した候補をコスト (関節の曲げ量 + 30 × 前方ずれ + 30 × 向きのずれ) '
              'の安い順に検証し、通った最初の候補で第 2 段 (押し込み) を解く。',
              '人体との距離: 指ありモデル (表示しているロボット) の表面から全身 {} 本'
@@ -994,8 +994,8 @@ class StageBuilder(object):
         s.layer('closest', '余裕が最小の人体の部位', closest_text,
                 colors=[CLOSEST_COLOR])
         s.layer('cyl', HUMAN_CYL_LABEL, colors=[HUMAN_CYL_COLOR])
-        s.layer('shell', '人体 + 6 cm (近づけない範囲)',
-                '円柱を 6 cm 膨らませた形。ロボットの表面がこの中に入ると棄却',
+        s.layer('shell', '人体 + 5 cm (近づけない範囲)',
+                '円柱を 5 cm 膨らませた形。ロボットの表面がこの中に入ると棄却',
                 colors=[HUMAN_SHELL_COLOR])
         s.layer('hand_shell', '差し出した手まわり + 2 cm',
                 '掌・指・同じ側の前腕だけは 2 cm (hover が掌から約 3 cm のため)',
@@ -1025,7 +1025,7 @@ class StageBuilder(object):
         stage.top_limits = self.top_limits_around([p.standing, base, p.palm],
                                                   margin=0.6)
         stage.legend = [
-            legend_handle(HUMAN_SHELL_COLOR, '人体 + 6 cm (手まわりは 2 cm)'),
+            legend_handle(HUMAN_SHELL_COLOR, '人体 + 5 cm (手まわりは 2 cm)'),
             legend_handle(CLOSEST_COLOR, '余裕が最小の部位'),
             legend_handle((230, 150, 80, 110), 'ロボットの干渉形状')]
         return stage
@@ -1209,7 +1209,7 @@ class StageBuilder(object):
         s.add(robot_visual_mesh(self.visual), ROBOT_COLOR)
         s.layer('cyl', HUMAN_CYL_LABEL, colors=[HUMAN_CYL_COLOR])
         s.layer('shell', '人体 + 5 cm (経路が入ってはいけない範囲)',
-                'hover の IK は 6 cm、経路の検証は 1 cm 緩い 5 cm',
+                'IK のコストは 6 cm から効き始め、検証は hover も経路も 5 cm',
                 colors=[HUMAN_SHELL_COLOR])
         s.layer('hand_shell', '差し出した手まわり + 2 cm',
                 '掌・指・同じ側の前腕だけは 2 cm', colors=[HAND_SHELL_COLOR])

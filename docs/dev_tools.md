@@ -2,11 +2,11 @@
 
 `scripts/` (本番: `run_pipeline_test.py`/`run_camera_pipeline_test.py` と
 それらが直接 import・subprocess 呼び出しする範囲) と、それ以外の
-grid search・中間結果の可視化・データ収集・ラベル付けなどの開発用
+データ作成・中間結果の可視化・較正・計測などの開発用
 プログラムを分けるため、後者は `tools/` (ROS 依存のものは `tools/ros/`)
 にまとめてある。本番パイプラインの説明は [README.md](../README.md) を
-参照し、このページは `tools/`/`tools/ros/` 以下の各プログラムの使い方を
-まとめる。
+参照し、このページは `tools/`/`tools/ros/` 以下の各プログラムの使い方と、
+実機ノードの bag テスト・表示ツール・実行速度などの詳細をまとめる。
 
 ## 位置づけとディレクトリ構成
 
@@ -46,38 +46,7 @@ _SCRIPTS_DIR = os.path.join(_THIS_DIR, '..', 'scripts')  # tools/ros/ 以下は 
 `generate_random_human_poses.py`/`estimate_palm_poses.py` 等を実行した
 結果をそのまま読める)。
 
-## パラメータ探索・チューニング
-
-### `tools/grid_search_collision_ik.py`
-
-`solve_palm_ik.py` の速度・成功率トレードオフ (初期値の数・干渉回避ペア
-設定・最大反復回数・干渉の重み/マージン・台車の可動域半幅・向き候補数・
-後処理 IK の閾値等) を、各軸の全組み合わせで `solve_palm_ik.py` を
-サブプロセス実行してグリッドサーチし、成功人数・1 人あたりの時間
-(warmup 除く)・事後検証の棄却内訳を集計する。初回は jax の再コンパイルに
-なるので各組を `--repeat` 回 (既定 2) 実行し最後の回を使う。
-`--dataset` (必須、複数可) には `skeletons/`・`palms/` を持つディレクトリを
-渡す。`--output` を指定すると結果を JSON Lines で追記する。
-
-```bash
-python3 tools/grid_search_collision_ik.py \
-    --dataset /tmp/data/tune \
-    --collision-pairs scripts/collision_pairs.json pairs16.json \
-    --attempts-per-pose 512 256 --output results.json
-```
-
-### `tools/grid_search_handshake_motion.py`
-
-`plan_handshake_motion.py` の軌道最適化のハイパーパラメータ
-(`--n-waypoints`/`--max-iterations`) の成功率・
-計算時間トレードオフを調べるグリッドサーチ。既定は OFAT (one-factor-at-
-a-time)、`--mode full` で全軸総当たりにできる。結果は
-`tools/grid_search_handshake_motion_results.csv` にも書き出す。
-
-```bash
-python3 tools/grid_search_handshake_motion.py --num-samples 100 \
-    --force-optimize
-```
+## 干渉ペア・到達範囲の作成
 
 ### `tools/build_collision_pairs.py`
 
@@ -133,17 +102,6 @@ python3 tools/build_hand_offer_reachability.py \
 python3 tools/draw_random_human_poses.py
 ```
 
-### `tools/plot_handshake_motion_2d.py`
-
-`run_pipeline_test.py --plan-motion` を実行 (または既存の作業ディレクトリ
-を再利用) し、軌道計画の結果を人物ごとに真上から見た 2 次元の図 (PNG) に
-する。台車の軌道・向き・人間の立ち位置/正面方向・差し出した手を描く。
-
-```bash
-python3 tools/plot_handshake_motion_2d.py 20 --seed 3 \
-    --initial-base-pose 5 0 3.14
-```
-
 ### `tools/render_pipeline_stages.py`
 
 `run_pipeline_test.py --plan-motion --side-by-side-transition` の作業
@@ -164,17 +122,6 @@ python3 tools/render_pipeline_stages.py \
     --output-dir docs/images/pipeline_stages [--viser]
 ```
 
-### `tools/summarize_final_base_placement.py`
-
-`run_pipeline_test.py` の作業ディレクトリ (複数可) を読み、IK が決めた
-最終の台車位置と人の位置関係 (方位・人の正面方向に沿った前方ずれ)・
-成功率・IK の計算時間を集計する。
-
-```bash
-python3 tools/summarize_final_base_placement.py \
-    /tmp/aero_demo_pipeline_xxxx /tmp/aero_demo_pipeline_yyyy
-```
-
 ### `tools/view_aero_collision_model.py`
 
 Aero の干渉 (コリジョン) モデル (`aero_demo.collision_model.
@@ -188,181 +135,58 @@ build_collision_model_urdf` が生成する box/cylinder/sphere のプリミテ�
 python3 tools/view_aero_collision_model.py
 ```
 
-### `tools/ros/print_palm_positions.py`
+### `tools/view_no_stop_press.py`
 
-`run_camera_pipeline_test.py` から ARM/RESET/IK/軌道計画を取り除き、
-ボタン操作なしでカメラ画像から掌推定だけを常時実行し続け、検出できた
-人物の掌の位置 (base_link 座標系) と IK 目標位置・実機の現在の手先位置
-(TF) を標準出力に print し続けるだけの検証用スクリプト。骨格は
-`visualization_msgs/MarkerArray` として `skeleton_markers` にも publish
-するので、rviz からも確認できる (`launch/view_skeleton.launch` 参照)。
-
-```bash
-python3 tools/ros/print_palm_positions.py
-```
-
-### `tools/ros/compare_hand_detectors.py`
-
-同じフレームに MediaPipe Holistic (計画時の掌推定) と Hands (押し込み直前の
-再認識) をかけ、掌の位置・向きの差 (検出器の差) を測る。首を計画時と同じ
-下向きにした後は台車・首とも動かさないので、人は肩〜手が映る距離
-(0.8〜1.5m) で手を差し出して静止する。結果は `--out-dir` (既定
-`data/palm_detector_compare/<日時>/`) に frames.jsonl / summary.json /
-overlay_*.png (Holistic=赤、Hands=緑) として保存する。共通処理は
-`tools/ros/palm_check_common.py` にある。
+止まらない押し込み (`scripts/no_stop_press.py`) を、保存した試行に人の手先と
+台車の位置のずれを仮想的に与えて viser で確かめる。実機ノードと同じ関数で、
+手前の hover・腕と台車の時間づけ・ずれの補正・押し込みの解き直し・腕の軌道の
+差し替えを計算し、時刻スライダー/Play で動かす。間に合うか (台車が止まってから
+検出・計測・IK が hover を通る時刻より前に収まるか、IK の時間は `--ik-scale` 倍)
+も表示する。保存した計画は当時のコードのもので、今のコードで計画し直すには
+`--replan` を付ける。ROS の環境と `FEETECH_HAND_DIR` が要る (roscore は不要)。
 
 ```bash
-python3 tools/ros/compare_hand_detectors.py --side R
-python3 tools/ros/compare_hand_detectors.py --side L --frames 100
+python3 tools/view_no_stop_press.py \
+    --work-dir data/real/2026-10-22/logs/20261022_160029
 ```
 
-### `tools/ros/replay_press_in_refine.py`
+## 実カメラパイプライン (`scripts/ros/run_camera_pipeline_test.py`)
 
-実機試行の bag で、押し込み直前の補正 (`_refine_press_in`) をやり直す。
-hover で止まっている区間の画像で実機ノードと同じく Hands で手を検出し、
-3 フレームずつ掌を選んで押し込み姿勢を解き直す。補正量の上限
-(`REFINE_MAX_*`) は外して、必要だった補正量と IK が解けるかを出し、実機
-ノードの上限で採用されるかに `*` を付ける。`--warmup approach` (既定) は
-実機ノードと同じく接近の開始から Hands を走らせて追跡を温め、`--warmup 0`
-は補正のときだけ Hands を呼ぶ。入力は試行の
-`person_NN.log` (同じディレクトリに `palms/`・`handshakes/`・`motions/`) と
-bag。roscore は不要。
+### 引数
 
-```bash
-python3 tools/ros/replay_press_in_refine.py \
-    data/real/2026-10-16/trial6_side_by_side/person_06.log \
-    data/real/2026-10-16/trial6_side_by_side/*.bag
-```
+| 引数 | 内容 |
+|---|---|
+| `--auto-execute` | IK・軌道計画が成功したら実機 (台車・腕・首) を動かす。付けなければ viewer で確認するだけ |
+| `--auto-arm` | viser 画面の ARM ボタンを押す代わりに起動直後から ARMED にする (無人の bag 再生テスト用) |
+| `--bag <path>` | 実カメラの代わりに rosbag を再生する (下の注意) |
+| `--no-robot-interface` | 実機 (`AeroROSRobotInterface`) に接続しない |
+| `--no-wait-for-client` | viser のブラウザクライアントの接続を待たない (既定は接続まで無期限に待つので、無人テストでは必須) |
+| `--no-viewer` | このノードの viser 画面を作らない。表示は下の表示ツールで行う (ARM/RESET もそのボタンから) |
+| `--remote-perception <ノード名>` | 人・手の検出をロボットの `robot_perception_node.py` で行い、結果だけを受ける ([README](../README.md) の「細い回線」)。カメラ画像は届かないので保存しない |
+| `--no-save-images` | 押し込み後・押し込み前の手の再検出失敗のカメラ画像をファイルに保存せず、各フレームの検出結果を `record.json` に残す (知らない人の試行用。bag は `record_camera_pipeline.launch save_images:=false` で録る) |
+| `--base-correction {scan,none}` | 押し込み前の台車位置の補正 (既定 `scan`: /scan の照合、`none`: 補正しない) |
+| `--save-dir <dir>` | 試行ごとの JSON・押し込み後の画像・再検出失敗の画像の保存先 (既定はログと同じ `/tmp/run_camera_pipeline_test_logs/<起動時刻>/`、画像は `/tmp` の別ディレクトリ) |
+| `--no-background-optimizer-warmup` | 軌道最適化 (jaxls) の warmup を別プロセスでなく同じプロセスで同期して行う |
+| `--voicevox-url <url>` | 起動時に応答を確かめる VOICEVOX エンジンの URL (空で確かめない) |
+| `--speech-lang {ja,en}` | ロボットの発話の言語 (既定 `ja`)。`en` も VOICEVOX で話し、VOICEVOX が読めない単語を含む文と手の出し方の助言はカタカナ英語 (声で ARM する言葉は日本語のまま) |
+| `--speech-voice`・`--speech-sound-action` | sound_play の voice・action/topic 名 (既定は `--speech-lang` ごとの値) |
+| `--no-clock-sync` | 起動時にロボットとの時計ずれを見つけても `tools/sync_robot_clock.ps1` で合わせず、警告だけする |
 
-## 実カメラデータの収集・ラベル付け
+トピック名・フレーム名・差し出し判定のしきい値・見張りのモデル・横並び移動の待ち時間
+などは引数ではなく、ファイル冒頭の定数 (`COLOR_TOPIC`・`DEPTH_TOPIC`・`SCAN_TOPIC`・
+`BASE_FRAME`・`ROBOT_HAND_FRAME`・`OFFER_SCORE_MIN` (0.65)・`MAX_PERSON_DISTANCE`・
+`MULTI_PERSON_MODEL`・`GRASP_CAPTURE_DURATION`・`SIDE_BY_SIDE_DELAY`・発話の文言
+`SPEECH` など) で決まる。
 
-以下の 3 つは、実カメラでの `offered_hand` (差し出し手) 判定
-(`estimate_palm_poses.OfferedHandSelector`) の精度を上げるための、
-データ収集 → ラベル付け → チューニングの一連の流れで使う。
+### bag テスト
 
-### 0. 連続録画
-
-`tools/ros/record_palm_offer_clips.py` は今の判定器が認識できた差し出し
-しか保存しないので、認識されなかった場面を集めるときは `rosbag record`
-で判定器に依存せず連続録画する (トピック名は `run_camera_pipeline_test.py`
-の既定値)。
-
-```bash
-mkdir -p data/real/2026-09-30_session1
-rosbag record -O data/real/2026-09-30_session1/session1.bag \
-    /camera/color/image_raw/decompressed \
-    /camera/depth/image_raw/decompressed \
-    /camera/color/camera_info /tf /tf_static
-```
-
-保存先は `data/real/<日付>_<セッション名>/` にする
-([`docs/test_data.md`](test_data.md))。
-
-`/tf_static` は latched なので、ロボット側が起動済みでも録画開始時に
-受け取れる。
-
-### 1. `tools/ros/extract_skeletons_from_bag.py`
-
-判定器に依存しない生の rosbag (上の連続録画) を読み込み、
-`--sample-interval` 秒 (既定 0.5) おきに骨格・掌位置姿勢・骨格重畳画像を
-機械的にサンプリングして保存するオフライン抽出ツール (roscore 不要)。
-`tools/ros/record_palm_offer_clips.py` が切り出した判定済みクリップを
-`--single-sample` で混ぜることもできる。
-
-```bash
-python3 tools/ros/extract_skeletons_from_bag.py \
-    --bag data/real/2026-09-30_session1/session1.bag \
-    --output-dir data/real/2026-09-30_session1
-```
-
-保存先には `skeletons/`/`palms/`/`images/` の 3 サブディレクトリができる
-(`skeletons/`/`palms/` はそれぞれ `estimate_palm_poses.py`/
-`tune_offer_selector.py` の入力形式と互換)。掌 JSON には判定の基準にした
-ロボット手先の位置 (`robot_position`, TF の `r_eef_grasp_link`) も保存し、
-`tune_offer_selector.py` はそれを使ってスコアを計算し直す。抽出し直しても
-付けた `human_label` は残る。
-
-### 2. `tools/label_offer_images.py`
-
-`extract_skeletons_from_bag.py` (または `record_palm_offer_clips.py`) が
-保存した骨格重畳画像を 1 枚ずつ viser の GUI パネルに表示し、
-Right/Left/Null ボタンで「実際にはどちらの手を差し出しているか」の
-人手ラベル (`human_label`) を対応する掌 JSON に書き込む。
-
-```bash
-python3 tools/label_offer_images.py \
-    --image-dir /tmp/offer_dataset/images \
-    --palm-dir /tmp/offer_dataset/palms
-```
-
-### 3. `tools/tune_offer_selector.py`
-
-人手ラベル付きサンプル (`human_label`) から `OfferedHandSelector` の
-パラメータ (判定軸のブレンド・ランプ・高さ方向の重み・分離度の重み) を
-ランダムサーチ + グリッド微調整で最適化する。結果は
-`tools/tuned_offer_selector_params.json` に保存する。
-
-```bash
-python3 tools/tune_offer_selector.py \
-    --skeleton-dir /path/to/skeletons --palm-dir /path/to/palms
-```
-
-## 実カメラパイプライン (`scripts/ros/run_camera_pipeline_test.py`) の掌クリップ収集と bag テスト
-
-### `tools/ros/record_palm_offer_clips.py`: クリップの録画
-
-実カメラ・実ロボットが動いている状態で実行する:
-
-```bash
-python3 tools/ros/record_palm_offer_clips.py
-# 保存先を変えたい場合
-python3 tools/ros/record_palm_offer_clips.py --save-dir /tmp/palm_offer_clips
-```
-
-`Ctrl-C` などで止めるまで無期限に動き続け、その間に検出した掌の差し出しを連番の
-ファイル名で次々に保存する (判定基準は `run_camera_pipeline_test.py` の ARMED 中の
-判定と同じ既定値に揃えてある)。掌の差し出しを検出すると、その時刻の `--pre-seconds`
-秒前 (既定 2.0) から `--post-seconds` 秒後 (既定 2.0) までの
-color/depth/camera_info/tf/tf_static を 1 本の `.bag` にまとめて `--save-dir`
-(既定 `data/palm_offer_clips/`) に保存する。同じ差し出し動作を 2 回に分けて録らない
-よう、1 クリップ保存後 `--cooldown-seconds` 秒 (既定 3.0) は次のトリガーを無視する。
-
-このノードは今の判定器が認識できた差し出ししか保存しないので、「差し出したのに
-認識されなかった」場面を集めるには使えない。その場合は `rosbag record` で連続録画して
-から `tools/ros/extract_skeletons_from_bag.py` で抽出する (下の「実カメラデータの収集・
-ラベル付け」参照)。
-
-保存されるファイルはクリップごとに 3 つ:
-
-```
-data/palm_offer_clips/
-    20260911_214500_R_000.bag   # color/depth/camera_info/tf/tf_static (4秒分)
-    20260911_214500_R_000.json  # trigger_stamp/offered_hand/pre_seconds/post_seconds/topics/bag_path/snapshot_path
-    20260911_214500_R_000.png   # 差し出しを検出した瞬間のカラー画像 + 骨格描画 (差し出し手は赤)
-```
-
-`~skeleton_image` には、購読者がいれば骨格・掌の有無や録画中かどうかに関わらず毎フレーム
-同じ骨格描画画像を publish する (差し出し手は赤で描く)。クリップを保存し終えてからの
-`--cooldown-seconds` の間だけ publish を止める。`rqt_image_view` 等で購読すれば、
-常時の検出状況をリアルタイムに確認できる。
-
-差し出し手判定の基準にするロボット手先の base_link 座標は、既定では `--robot-hand-frame`
-(既定 `r_eef_grasp_link`、実機では `/aero_state_publisher` が配信する) を毎フレーム TF
-で引いて使う (`estimate_palm_poses.OfferedHandSelector` 自身の既定動作 (未指定/`None`) は
-合成骨格向けの「人物より world +x 側にロボットがいる」という前提で、実カメラ・base_link
-座標系では食い違うため使わない)。ロボット未接続などでまだ TF が引けない間だけ概算値
-`(0.32, -0.55, 0.93)` にフォールバックする。差し出しているのに判定が届かないときは
-`--offer-score-min` (既定 0.65) を調整する。
-
-### `run_camera_pipeline_test.py` の bag テスト用オプション
-
-保存したクリップ (または [`test_data.md`](test_data.md) の切り出し bag) を `--bag` で渡せば、
+切り出し bag ([`test_data.md`](test_data.md)) を `--bag` で渡せば、
 実カメラ・実ロボットの TF 配信なしにパイプライン全体をそのままテストできる。
 
 ```bash
 python3 scripts/ros/run_camera_pipeline_test.py \
-    --bag data/palm_offer_clips/20260911_214500_R_000.bag \
-    --auto-arm --no-wait-for-client
+    --bag data/real/2026-10-15/trial1_side_by_side/camera_pipeline_2026-10-15_trial1_side_by_side.bag \
+    --auto-arm --no-robot-interface --no-wait-for-client
 ```
 
 **注意 (既知の問題):** `HandshakePipelineNode` の構築 (TF 待ちを含む)
@@ -372,26 +196,16 @@ python3 scripts/ros/run_camera_pipeline_test.py \
 6 節)。切り出し bag の `replay.sh` は、初期化中だけ TF を先頭 1 秒ぶんループ再生して
 この問題を避けている ([`test_data.md`](test_data.md))。
 
-- `--bag <path>`: 実カメラの代わりに指定した rosbag を再生する (内部で `rosbag play
-  --clock` をサブプロセスとして起動し、`/use_sim_time` をあわせて有効にする)。
-  再生は等速で 1 回だけ (速度を変えたり繰り返したりするときは、上の注意と同じく
-  `rosbag play` を別に起動する)。
-- `--auto-arm`: viser 画面の ARM ボタンを押す代わりに起動直後から ARMED 状態にする
-  (無人でのバッグ再生テスト用)。ARMED は差し出し手が決まるまで時間制限なく待つ。
-  `--auto-execute` で IK・軌道計画に失敗して動かせなかったときは ARMED のまま次の差し出しを
-  待つ (今の手を動かすか向きを変えるまで次の差し出しは受け付けない)。
-- `--no-wait-for-client`: viser のブラウザクライアント接続を待たずに起動を続ける (既定では
-  接続まで無期限に待つため、無人テストでは必須)。表示自体を見たいときは外して、普段どおり
-  viser の URL をブラウザで開けばよい。
-- `--no-robot-interface`: 実機 (`AeroROSRobotInterface`) に接続しない。
-- `--no-viewer`: このノードの viser 画面を作らない。表示は下の
-  [表示ツール](#表示ツール-scriptshandshake_viewerpy) で行う (ARM/RESET もそのボタンから)。
-- `--force-optimize` (既定 False): 候補が検証に通っていても必ず jaxls の軌道最適化まで
-  実行させる (`plan_handshake_motion.py` の同名オプションと同じ、計算時間の計測用。
-  [`jax_compilation_cache.md`](jax_compilation_cache.md) 11 節)。通常運用では付けない。
+- `--bag` は内部で `rosbag play --clock` をサブプロセスとして起動し、`/use_sim_time` を
+  あわせて有効にする。再生は等速で 1 回だけ (速度を変えたり繰り返したりするときは、
+  上の注意と同じく `rosbag play` を別に起動する)。
+- `--auto-arm` の ARMED は差し出し手が決まるまで時間制限なく待つ。`--auto-execute` で
+  IK・軌道計画に失敗して動かせなかったときは ARMED のまま次の差し出しを待つ (今の手を
+  動かすか向きを変えるまで次の差し出しは受け付けない)。
+- 表示を見たいときは `--no-wait-for-client` を外して、普段どおり viser の画面を開けばよい。
 
 `--auto-execute` を指定しなければ実機は一切動かさず viewer 上での確認のみになるので、
-このテストに実ロボットは不要 (`--bag` のクリップに `tf`/`tf_static` も含めている
+このテストに実ロボットは不要 (切り出し bag に `tf`/`tf_static` も含めている
 ため、実ロボットの TF 配信も不要)。
 
 ### 表示ツール (`scripts/handshake_viewer.py`)
@@ -468,11 +282,10 @@ python3 scripts/handshake_viewer.py --ros \
 実行速度には関係しない。
 
 - 速度の上限: 台車は `BASE_MAX_VEL`/`BASE_MAX_ANGVEL` (並進 0.40 m/s・回頭 1.2 rad/s、
-  ロボット本体側の `aero_base_link.yaml` の `max_velocity` と必ず一致させる。
-  `--base-max-vel`/`--base-max-angvel` で下げられる)、
+  ロボット本体側の `aero_base_link.yaml` の `max_velocity` と必ず一致させる)、
   腕・首・腰・リフターは URDF の `velocity`。指令ではこれに `VEL_LIMIT_RATIO`
-  (既定 0.9) を掛けた値までしか使わない。
-- 加速度の上限: 上記の速度まで `ACCEL_TIME` 秒 (既定 0.4) かけて加速する値。大きくする
+  (0.9) を掛けた値までしか使わない。
+- 加速度の上限: 上記の速度まで `ACCEL_TIME` 秒 (0.4) かけて加速する値。大きくする
   ほどゆるやかに加減速するが、全体の所要時間は延びる。
 - 各区間の所要時間は、その区間で律速する軸 (台車の並進・回頭、各関節) の速度または
   加速度がちょうど上限になる長さにする。実機のコントローラ (腕は
@@ -485,14 +298,14 @@ python3 scripts/handshake_viewer.py --ros \
   送る (`_send_base_trajectory`)。skrobot の `move_trajectory_sequence` のままだと、静止状態から
   最初の区間の速度へいきなり跳ぶため。
 
-押し込みの後は、既定で横並び移動 (つないだ手を人の体の横へ下ろしながら横並びへ移る) を続けて
+押し込みの後は、横並び移動 (つないだ手を人の体の横へ下ろしながら横並びへ移る) を続けて
 行う。計画が移動先まで最後まで解けた (`verified`、`side_by_side_transition.MIN_FRACTION`)
 人だけで、解けていない試行は実機を動かさない。
-押し込み終了 (「どうぞ」) から `--side-by-side-delay` 秒 (既定 4.0) 後に「一緒に横に並びますね」
+押し込み終了 (「どうぞ」) から `SIDE_BY_SIDE_DELAY` 秒 (4.0) 後に「一緒に横に並びますね」
 (定数 `SPEECH_TRANSITION_TEXT`) と発話して動き出す。人の手を引いて動くので、各区間は
-`--side-by-side-segment-time` 秒 (既定 0.2) 以上かける。押し込み後の画像の保存
-(`--grasp-capture-duration`) は動き出すまでで打ち切る。
-接近中と横並び移動中は首で人の顔を追い (`--no-head-tracking` で、ARMED 中の追従・見渡しとともに無効)、hover に着いたら首を
+`handshake_stages.TRANSITION_MIN_SEGMENT_TIME` 秒 (0.2) 以上かける。押し込み後の画像の保存
+(`GRASP_CAPTURE_DURATION`、3 秒) は動き出すまでで打ち切る。
+接近中と横並び移動中は首で人の顔を追い、hover に着いたら首を
 計画の角度 (掌を見る) に戻して押し込む。
 追従の目標の方位が首ヨーの可動域 (約 ±120°) から 10° (`HEAD_TRACK_YAW_OUT_MARGIN_DEG`) を超えて
 外れている間は追わずに今の向きで待ち、今の首ヨーと目標の方位が 45° (`HEAD_TRACK_RESEED_DEG`) を
@@ -509,20 +322,20 @@ python3 scripts/handshake_viewer.py --ros \
 [debug][segment] waypoint数=21 計画上のdyaw=-35.2deg (=[...]) 送信直前odom_yaw=0.3deg time_list合計=8.94s (=[0.35, 0.31, ...])
 ```
 
-## 複数人の見張り (`--multi-person-model`)
+## 複数人の見張り
 
 Holistic は追跡モードで一度捕まえた人の周りしか探さないので、ほかの人が手を
-出しても気が付かない。見張りは既定で有効で (`--multi-person-model` の既定は
-`~/.mediapipe/models/pose_landmarker_lite.task`。ファイルが無ければ警告して
-見張りなし、`--multi-person-model none` で無効)、
-`src/aero_demo/multi_person_watcher.py` の見張りが別スレッドで動き、
+出しても気が付かない。そこで見張りを常に動かす (モデルは定数 `MULTI_PERSON_MODEL`
+= `~/.mediapipe/models/pose_landmarker_lite.task`。ファイルが無ければ警告して
+見張りなし)。`src/aero_demo/multi_person_watcher.py` の見張りが別スレッドで動き、
 
 1. PoseLandmarker (IMAGE モード) で全員の体の骨格を取る。画像全体ではほぼ
    1 人しか返さないので、見つけた人を黒く塗って探し直す (1 回 55〜80 ms)。
 2. 体幹の位置 (3 次元と画像上の近い方) で人に番号を振る。
 3. 体の骨格だけの粗い候補スコア (手がロボットの方へ出ているか・腰より上か)
    が今見ている人より 0.25 以上高く 0.5 以上の人がいれば、0.1 秒続いたら
-   見る人を切り替える (Holistic・平滑化・静止判定を作り直す。確定後は固定)。
+   見る人を切り替える (`MULTI_PERSON_SWITCH_*`。Holistic・平滑化・静止判定を
+   作り直す。確定後は固定)。
    誰も手を出していない (全員のスコアが 0.3 未満) ときは、スコアの小さな差
    (手首の高さなど) ではなく `idle_cost` = ロボットからの水平距離 [m]
    + 正面からの方位 × 0.5 m/rad + こちらを向いていない度合い (肩の線から、
@@ -531,19 +344,19 @@ Holistic は追跡モードで一度捕まえた人の周りしか探さない�
    正面の近くでこちらを向いた人を見るため)。
 4. Holistic と Hands には、ほかの人を黒く塗った画像全体を渡す (切り出すと
    範囲が動いたときに Holistic の追跡がずれて骨格が崩れる)。1 人のときは
-   塗る所がないので、今までとまったく同じ入力になる。
+   塗る所がないので、見張りなしと同じ入力になる。
 5. 椅子などを人と見ないよう、鼻・肩の高さ (床から、深度で測る) が 0.8 m
    未満か測れない骨格は見張りで人として数えない。Holistic の骨格がそう
    なら、idle・ARMED 中は首の追従・差し出しの判定に使わず (人が見えないのと
    同じ)、0.5 秒続いたらその範囲を 5 秒塗って Holistic を作り直す
-   (`[multi-person] 人でないもの ... を見ていたので` が出る)。11/24 の実機の
+   (`[multi-person] 人でないもの ... を見ていたので` が出る)。実機の
    録画では、立った人は肩 1.13〜1.22 m、誤検出は肩 0.62 m 以下だった。
    しゃがんだ人・子どもはこの高さを下回ると見ない。
 
-条件付きの見渡し (`--no-head-glance` で無効): ARMED 中、見ている人が 8 秒
+条件付きの見渡し: ARMED 中、見ている人が 8 秒
 手を出しかけなければ (スコア 0.3 未満)、首ヨーを今の向きに近い側の端 (60°)
 → 反対の端へ 80°/s で振って各端で 0.6 秒見てから、元の人へ 1.5 秒で戻す
-(約 5 秒、`[head] 選んだ人が手を出さないので、…` が出る)。画角の外で手を出した
+(約 5 秒、`HEAD_GLANCE_*`、`[head] 選んだ人が手を出さないので、…` が出る)。画角の外で手を出した
 人に気づくため。人が見えないときの見渡し (端・中央で上下 2 段、15 秒以上) より
 短くして、元の人から目を離す時間を減らしている。見渡している間は元の人を
 見失っても選び直さず、誰かが手を出してその人へ移ったら見渡しをやめる。
@@ -551,25 +364,26 @@ Holistic は追跡モードで一度捕まえた人の周りしか探さない�
 約 11 秒ごとに見渡す)。
 
 遠くの人だかりは、見張り・Holistic・Hands に渡す前に画像から消す
-(`--far-mask-depth`、既定 2.5 m。0 以下で無効)。深度がこれより遠い画素を
+(`people_pose_estimator.FAR_MASK_DEPTH`、2.5 m)。深度がこれより遠い画素を
 黒く塗り、深度の無い画素 (人の縁・髪で抜けやすい) と、近い画素から画像の幅の
 3% 以内は塗らない。指などの細い所は深度が背景の値になりやすく、余白なしで
-塗ると手が欠けて Hands が手を見つけなくなる (10/15 試行1 の bag で 27/54 →
-0/54 フレーム、余白ありで 36/54)。1 フレーム 2〜4 ms。表示・保存の画像は元のまま。見張りが見つけるのは最大 4 人なので、奥の人で数を使い切って
-手前の人を見落とすのも防ぐ。これまでの差し出し (11/20〜11/27 の 40 回) は
-体幹がロボットから 2.2 m 以内だった。
+塗ると手が欠けて Hands が手を見つけなくなる (実機の bag で手を見つけたフレームが、
+塗らないとき 54 中 27、余白なしで 0、余白ありで 36)。1 フレーム 2〜4 ms。表示・保存の
+画像は元のまま。見張りが見つけるのは最大 4 人なので、奥の人で数を使い切って
+手前の人を見落とすのも防ぐ。実機の差し出し 40 回は、どれも体幹がロボットから
+2.2 m 以内だった。
 
 モデルは `https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task`
-(`_lite` を `_full` にすると full)。lite を勧める (11/24): full だと同じプロセスの
+(`_lite` を `_full` にすると full)。lite を使うのは、full だと同じプロセスの
 Holistic が 1 フレーム約 2 ms (遅い方の 1 割で約 2〜10 ms) 遅くなり、lite では
-見張りなしと同じだった (rosbag 再生)。本命の確定の時刻は lite でも変わらない
-(1 人の bag 4 本は今の方式と一致、合成 2 組は単独比 ±0.0 / -0.27 秒)。
-見張りを回す間隔を空けると、本命の確定がその分遅れる (0.4 秒で約 +0.6 秒) ので
+見張りなしと同じだったため (rosbag 再生)。lite でも差し出しの確定の時刻は見張りなしと
+ほぼ同じ (1 人の bag 4 本で一致、合成 2 組で ±0.0 / -0.27 秒)。
+見張りを回す間隔を空けると、確定がその分遅れる (0.4 秒で約 +0.6 秒) ので
 空けていない。
 
 ### `tools/eval_multi_person_offer.py`: 確定までのオフライン比較
 
-同じフレームを今の方式 (Holistic を画像全体に) と見張りありの両方に通し、
+同じフレームを見張りなし (Holistic を画像全体に) と見張りありの両方に通し、
 差し出しの確定 (`PalmPoseEstimator` の `offered_hand`) の時刻・その人の番号・
 処理時間を `events.json` に、フレームごとの内訳を `frames.jsonl` に、重ねた
 動画を `overlay.mp4` (`--video`) に出す。見張りは測った処理時間だけ遅れて結果が
@@ -586,15 +400,39 @@ Holistic が 1 フレーム約 2 ms (遅い方の 1 割で約 2〜10 ms) 遅く�
 
 ```bash
 python3 tools/eval_multi_person_offer.py --source composite \
-    --bag data/bags/camera_pipeline_2026-11-19-14-49-51.bag --start 8 --end 17 \
-    --bag-b data/bags/camera_pipeline_2026-11-23-16-46-33.bag --start-b 12.8 \
+    --bag <A の bag> --start 8 --end 17 \
+    --bag-b <B の bag> --start-b 12.8 \
     --b-shift -0.30 --b-delay 1.0 \
-    --model ~/work/multiperson_data/models/pose_landmarker_lite.task \
+    --model ~/.mediapipe/models/pose_landmarker_lite.task \
     --output-dir /tmp/mp_eval --video
 ```
 
-`tools/ros/scan_multi_person_bags.py` は bag を間引いて見張りに通し、2 人以上
-写っている区間を探す。
+## 人だかりの合成
+
+[`test_data.md`](test_data.md) の「閉ループの合成」のデータを作る・流す道具。
+
+### `tools/make_crowd_bag.py`・`tools/screen_crowd_sources.py`
+
+`make_crowd_bag.py` は実機の bag に、ほかの bag から深度で切り抜いた人
+(PoseLandmarker の bbox + 深度) を部屋の指定の位置に立たせて重ね、カラーと深度の画像
+だけを差し替えた bag (`--out-bag`、ノードの rosbag 再生に使える) と確認用の mp4
+(`--out-video`) を作る。人の設定は `--people` (JSON の配列、素材の bag・区間・置く位置・
+向き)。`screen_crowd_sources.py BAG OUT.jsonl` は素材を選ぶため、bag の各時刻の人の
+差し出しスコア (見張りと同じ式、ロボットの向きは最悪の場合) と見え方を出す。
+
+### `tools/crowd_sim_prepare.py`・`tools/ros/crowd_sim_camera.py`・`tools/ros/fake_aero_controllers.py`
+
+閉ループの合成カメラ。`crowd_sim_prepare.py <場面の JSON> <出力 pkl>` が、場面の人ごとに
+実機の bag の区間から人を切り抜いて置く位置と一緒にまとめる (区間は場面の時刻で
+切り替えられる)。`crowd_sim_camera.py --scene <pkl>` は、偽のコントローラ
+`fake_aero_controllers.py` が出す `/joint_states`・`/odom` から頭のカメラの位置を求め、
+部屋 (床・壁・箱) と人の点群を描いてカラー・深度・camera_info と TF を出す
+(`--scan` で /scan も、`--slip-xy`/`--slip-yaw` で台車のスリップ、`--scan-walkers` で
+スキャンにだけ出る歩く人)。首を振れば画像も変わるので、録画の再生では試せない見張り・
+見渡しを確かめられる。`fake_aero_controllers.py` は腕・首・腰・脚・台車の
+follow_joint_trajectory のアクションサーバで、指令どおりに動いたとして `/joint_states`・
+各コントローラの state・`/odom` を出す (ゴールの差し替えは joint_trajectory_controller と
+同じ扱い)。どれも専用の roscore で動かし、実機にはつながない。
 
 ## 実機データでの回帰テスト
 
@@ -615,7 +453,9 @@ python3 tools/ros/clip_bag.py <全体 bag> <出力 bag> \
 `run_camera_pipeline_test.py` が試行ごとに保存した skeletons/palms の
 JSON を、ノードと同じ `HandshakePlanner` (IK -> 軌道計画 -> 横並び移動の
 計画) で解き直し、到達段階と保存時から変わった試行を出す。骨格検出の
-揺れが入らないので変更前後の比較に使う。
+揺れが入らないので変更前後の比較に使う。`--out` で試行ごとの記録を JSON に、
+`--motion-dir` で解き直した軌道を保存する。`--transition-only` は保存時の
+押し込み姿勢から横並び移動だけを解き直す。roscore は不要。
 
 ```bash
 python3 tools/ros/resolve_saved_trials.py data/real/2026-10-13/logs
@@ -678,6 +518,18 @@ python3 tools/ros/calibrate_head_camera.py --bag other.bag --no-optimize \
     --head-to-camera 0.02918 0.00703 0.19434 -0.004963 -0.024023 0.012764 0.999618
 ```
 
+## 計算時間の内訳
+
+`scripts/qprof.py` は、環境変数 `MFIX_QPROF` に出力ディレクトリを入れたときだけ
+各スクリプトの関数を包み、段階ごとに solve 本体・jax のコンパイル・FK・事後検証・
+人の腕・Python の排他的な時間を測って `<出力ディレクトリ>/<スクリプト名>_<pid>.json` に
+書く (無効なら何もしない)。集計は次の 2 つ。
+
+```bash
+python3 tools/q_profile_summary.py <prof のディレクトリ> [--depth 3] [--episodes] [--calls] [--fns] [--md]
+python3 tools/q_profile_report.py <prof のディレクトリ> [--n 67]   # 計画の 5 段と warmup に分けた 1 人あたりの秒
+```
+
 ## 実機の動作確認
 
 ### `tools/ros/test_base_velocity.py`
@@ -690,4 +542,17 @@ python3 tools/ros/calibrate_head_camera.py --bag other.bag --no-optimize \
 ```bash
 python3 tools/ros/test_base_velocity.py
 python3 tools/ros/test_base_velocity.py --velocity 0.03 --duration 5.0
+```
+
+### `tools/sync_robot_clock.ps1`
+
+PC (Windows と WSL) とロボットの時計ずれを測り、ずれていれば合わせる (Windows 側は
+管理者権限が要るので、ずれている時だけ UAC で昇格する)。`-CheckOnly` で測るだけ、
+`-Install` でログオン時と 30 分ごとに動くタスクを登録する。
+`run_camera_pipeline_test.py` は起動時にずれを見つけるとこのタスクを起動して合わせる
+(`--no-clock-sync` で警告だけ)。
+
+```powershell
+.\tools\sync_robot_clock.ps1
+.\tools\sync_robot_clock.ps1 -CheckOnly
 ```

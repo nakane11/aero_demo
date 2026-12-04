@@ -8,7 +8,7 @@
          roslaunch aero_demo record_camera_pipeline.launch
          # 保存先を変える場合
          roslaunch aero_demo record_camera_pipeline.launch prefix:=/tmp/session1
-         # 知らない人の試行: カメラ画像を録らない (ノードも no-save-images オプションで起動)
+         # 知らない人の試行: カメラ画像を録らない (ノードも --no-save-images で起動)
          roslaunch aero_demo record_camera_pipeline.launch save_images:=false
 
        save_images:=false の bag は画像が無いので run_camera_pipeline_test.py の

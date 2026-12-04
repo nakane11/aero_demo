@@ -36,8 +36,8 @@ MediaPipe 形式の骨格・掌の
    人の横に並び、腕は関節の線形補間で hover 姿勢へ上げる。幾何的に作った軌道で干渉が
    残ったときだけ jaxls で最適化し、全 waypoint を事後検証して `verified` に入れる
    (初期位置から接近開始位置までの直進は `lead_in_verified`)。
-   `--initial-base-pose X Y YAW` で初期台車位置を変えて試せる
-   (`run_pipeline_test.py` にも同名のオプション)。
+   ロボットの初期位置は原点 (定数 `INITIAL_BASE_POSE`) で、人はその前方 3.0 m に
+   平行移動して解く。
    `--side-by-side-transition` を付けると、押し込み (掌を合わせた姿勢) の後に、
    つないだ手を人が肩から体の横へ下ろすのに合わせてロボットも人と横並びになる
    区間も計画し、軌道 JSON の `transition` に保存する
@@ -104,8 +104,7 @@ fork を使う:
   `skrobot.data.aero_urdfpath`
 * `batch_inverse_kinematics` の `use_base='planar'` +
   `base_limits` (台車の平面移動を含む全身バッチ IK と、その移動範囲の
-  指定 -- `run_camera_pipeline_test.py` の
-  `--base-x-range`/`--base-y-range`/`--base-yaw-range` はこれを渡している)
+  指定)
 * `batch_inverse_kinematics` の `collision_link_list`/
   `collision_obstacles` (干渉回避付きバッチ IK。
   `backend='jax'` の勾配降下法でしか使えない)
@@ -200,8 +199,8 @@ python3 view_handshake_poses.py
 `--plan-motion --viewer` なら、5 は `view_handshake_poses.py` の代わりに
 軌道を再生できる `view_handshake_motion.py` を開く (横並び移動は押し込みに続けて
 再生され、人の腕もロボットの手に追従する)。
-`--base-x-standing-margins`/`--front-offset-weight`/`--facing-yaw-weight` は
-そのまま `solve_palm_ik.py` に渡される (最終台車位置の比較に使う)。
+`--input-set <ディレクトリ>` を付けると 1/2 を省き、保存した骨格・掌のセット
+(例: [`docs/test_data.md`](docs/test_data.md) の `seed0_ik_targets/`) を使う。
 各段階の図と数値は
 [`docs/handshake_pipeline_stages.md`](docs/handshake_pipeline_stages.md)。
 
@@ -211,7 +210,7 @@ python3 view_handshake_poses.py
 する人間の手は掌 JSON の `offered_hand` で決まる。
 使うロボットの腕は人間の手の反対側。
 
-上記の 3. を含め、grid search・データ収集・ラベル付けなど本番パイプライン
+上記の 3. を含め、データ作成・可視化・較正など本番パイプライン
 に必須ではない開発・デバッグ用のプログラムは `tools/` (ROS 依存のものは
 `tools/ros/`) にまとめてある。一覧・使い方は
 [`docs/dev_tools.md`](docs/dev_tools.md) を参照。
@@ -224,20 +223,42 @@ python3 view_handshake_poses.py
 実機 (台車・腕・首) を動かす (付けなければ viewer で確認するだけ)。
 横並び移動が解けていない試行は実機を動かさない。
 
+ふだんの実機での起動 (PC、ロボットの ROS マスターにつないだ端末で):
+
+```bash
+# 1. ロボットの圧縮画像を戻し、頭 -> カメラの TF を出す
+roslaunch aero_demo decompress.launch
+# 2. 録画 (任意、data/bags/camera_pipeline_<日時>.bag)
+roslaunch aero_demo record_camera_pipeline.launch
+# 3. ノード。viser の画面がブラウザで開くので、ARM を押す
+python3 scripts/ros/run_camera_pipeline_test.py --auto-execute
+```
+
+知らない人の試行ではカメラ画像を残さない: 録画を `save_images:=false`、ノードを
+`--no-save-images` 付きで起動する (検出結果は `~detections` と `record.json` に残る)。
+
+発話には VOICEVOX エンジンが要る (`--voicevox-url`、起動時に応答を確かめ、
+応答しなければ赤字で警告する)。起動時にロボットとの時計ずれを見つけると
+`tools/sync_robot_clock.ps1` のタスクで合わせる (`--no-clock-sync` で警告だけ)。
+トピック名・判定のしきい値・横並び移動の待ち時間などは引数ではなく
+`run_camera_pipeline_test.py` 冒頭の定数 (`COLOR_TOPIC`・`OFFER_SCORE_MIN`・
+`SIDE_BY_SIDE_DELAY` など)、実行速度の上限は `src/aero_demo/execution_timing.py` の
+定数で決まる。
+
 詳細ログ (`[debug]` など) は画面には出さず、
 `/tmp/run_camera_pipeline_test_logs/<起動時刻>/` に起動時 (`startup.log`) と
 試行 (人) ごと (`person_01.log`, ...) のファイルで保存する
 (起動ごとに別のディレクトリで、最新は `latest` からたどれる)。
 
-rosbag を再生すれば実カメラ・実ロボットなしで同じパイプラインを試せる:
+rosbag を再生すれば実カメラ・実ロボットなしで同じパイプラインを試せる。
+切り出した試行の bag には再生手順をまとめた `replay.sh` がある
+([`docs/test_data.md`](docs/test_data.md)):
 
 ```bash
-python3 scripts/ros/run_camera_pipeline_test.py \
-    --bag data/palm_offer_clips/20260911_214500_R_000.bag \
-    --auto-arm --no-wait-for-client
+bash data/real/2026-10-15/trial1_side_by_side/replay.sh
 ```
 
-ただし `--bag` を付けると初期化中に `/clock` が来ず止まることがある
+`--bag` で直接渡すこともできるが、初期化中に `/clock` が来ず止まることがある
 (既知の問題。回避策は [`docs/jax_compilation_cache.md`](docs/jax_compilation_cache.md) 6 節
 と各試行の `replay.sh`)。
 
@@ -247,7 +268,7 @@ WiFi「sanshiro」では、ロボットから PC へ流せるのが tailscale �
 1〜2.5 Mbit/s (場所で大きく変わる) で、画像を PC へ送ると数秒遅れる。そのときは、
 人・手の検出 (遠くを塗る・Holistic・Hands・深度での 3D 化・見張りの
 PoseLandmarker) をロボットの `scripts/ros/robot_perception_node.py` で行い、PC は
-結果だけ (1 組 1〜3 kB) を受けて判定・IK・計画を今までどおり行う。ロボット
+結果だけ (1 組 1〜3 kB) を受けて判定・IK・計画を行う。ロボット
 (aerov、i5-7500T) で 6〜9 組/秒、撮影から PC の判定まで中央 0.3 秒 (PC で検出する
 ときより約 0.1 秒長い)。
 
@@ -270,15 +291,15 @@ bash tools/robot_perception/deploy.sh
 ssh -t leus@100.90.41.113 'bash ~/aero_perception/run.sh'
 # 3. PC では decompress.launch を立てず (画像が回線を流れる)、頭 -> カメラの TF だけ出す
 rosrun tf2_ros static_transform_publisher 0.02918 0.00703 0.19434 -0.004963 -0.024023 0.012764 0.999618 head_link camera_link
-# 4. PC のノード (いつもの引数に --remote-perception を足す)
-python3 scripts/ros/run_camera_pipeline_test.py --remote-perception /robot_perception ...
+# 4. PC のノード (上のふだんの起動に --remote-perception <ロボットのノード名> を足す)
+python3 scripts/ros/run_camera_pipeline_test.py --auto-execute --remote-perception /robot_perception
 ```
 
 PC のノードの起動時に「ロボットのコードはこの木と同じです」と出れば配った版で
 動いている。「実機への接続が完了しました」の後に赤字の警告 (action が応答しない)
 が出たら実機の腕・首は動かせない。実行中に「ロボットの結果が 3 秒届いていません」
-が出るのは、ロボットのノードが止まったか回線が途切れたとき (12/03 は WiFi の
-アクセスポイントの切り替えで上下とも 6〜10 秒止まった)。
+が出るのは、ロボットのノードが止まったか回線が途切れたとき (WiFi のアクセス
+ポイントの切り替えでも数秒止まる)。
 
 PC がロボットのトピックをそのまま受けると、/scan (40 Hz) だけで 2.4 Mbit/s、
 /tf 0.7、/odom 0.3、コントローラの状態 0.3、動いている間の軌道のフィードバック
@@ -291,9 +312,9 @@ PC がロボットのトピックをそのまま受けると、/scan (40 Hz) だ
 PC で /tf や画像を購読するほかのもの (rviz・`rostopic hz`・
 `handshake_viewer.py --ros` など) は立てない。
 
-録画も分ける。rosbag は PC のノードとは別に購読するので、いつもの
+録画も分ける。rosbag は PC のノードとは別に購読するので、ふだんの
 `record_camera_pipeline.launch` を PC で立てると /scan・/tf などが絞る前の量で
-回線に乗り、/joint_states が数秒遅れて実機の動作が止まる (12/03)。
+回線に乗り、/joint_states が数秒遅れて実機の動作が止まる。
 
 ```bash
 # PC: PC のノードの出力とロボットの検出結果だけ
@@ -311,10 +332,10 @@ scp leus@100.90.41.113:aero_perception/bags/robot_<日時>.bag data/bags/
 
 次の詳細は [`docs/dev_tools.md`](docs/dev_tools.md) にまとめてある。
 
-- 掌の差し出しを自動で切り出して保存する `tools/ros/record_palm_offer_clips.py` と、
-  保存したクリップを使う `--bag`/`--auto-arm`/`--no-wait-for-client` の使い方
+- bag 再生テストでの `--bag`/`--auto-arm`/`--no-wait-for-client`/`--no-robot-interface` の使い方
 - `--auto-execute` で実機を動かすときの再生速度の決め方 (`BASE_MAX_VEL` など)・
   横並び移動の実行・ログの読み方
+- 表示ツール `scripts/handshake_viewer.py` と `--no-viewer`
 
 テストに使う実機データの一覧は [`docs/test_data.md`](docs/test_data.md)。
 

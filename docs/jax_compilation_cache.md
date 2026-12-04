@@ -3,8 +3,7 @@
 `solve_palm_ik.py`(バッチ IK)と `plan_handshake_motion.py`(jaxls の軌道
 最適化)は、どちらも jax の JIT コンパイルに依存しており、初回コンパイルは
 数秒〜数十秒かかる。この文書は、そのコンパイル・永続キャッシュまわりの
-仕様と対策をまとめる。README.md の「環境構築」からはリンクのみを残し、
-詳細はこちらに集約する。
+仕様と対策をまとめる。
 
 ## 1. 永続コンパイルキャッシュの基本
 
@@ -19,8 +18,8 @@
 | `JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES` | `0` |
 
 事前に環境変数を設定しておけば、そちらが優先される。JIT コンパイルは、計算
-グラフの形状(`--collision-ik-stop`/`--attempts-per-pose`/`--skeleton-dir`
-の有無/使う腕などで決まる)ごとに初回だけ必要な重い処理で、以降は同じ
+グラフの形状(反復回数 `DEFAULT_COLLISION_IK_STOP`/初期値の数
+`DEFAULT_ATTEMPTS_PER_POSE`/使う腕などで決まる)ごとに初回だけ必要な重い処理で、以降は同じ
 venv/jax バージョンで同じ形状の計算であればディスクキャッシュから読み込まれる。
 
 キャッシュのキー(フィンガープリント)はコンパイル前 HLO から決まる。
@@ -41,8 +40,7 @@ venv/jax バージョンで同じ形状の計算であればディスクキャ�
 `run_camera_pipeline_test.py` は起動時に `HandshakePlanner.warmup()`
 (`_warmup_body`)を実行する。左右それぞれの腕で IK(`solve_person_ik`)と
 `plan_person_motion`(`force_optimize=True` で jaxls の軌道最適化まで必ず
-実行)をダミー目標に対して 1 回ずつ解き、`--side-by-side-transition`(この
-スクリプトでは常に有効)のときは
+実行)をダミー目標に対して 1 回ずつ解き、
 横並び移動のバッチ IK(`side_by_side_transition.warmup_batch_ik`)も解く。
 乱数は warmup 中だけ固定シードにし、終了後に元へ戻す。
 軌道最適化 (jaxls) の warmup は、既定では別プロセスで行い、最適化が要る人の
@@ -128,7 +126,7 @@ jaxls が計算グラフに焼き込む FK 由来の定数が実行ごとに微�
 (warmup・実機接続を含む `__init__` 一式)が**完了してから** `rosbag play
 --clock` をサブプロセスとして起動する実装になっている。そのため `/clock` が
 一切配信されていない状態で `__init__` 内の TF 待ち等に入り、**起動が永久に
-デッドロックする**(実機コントローラの無い開発環境で発生を確認)。
+デッドロックする**ことがある。
 
 回避策: `rosbag play <bag> --clock` を**先に別プロセスとして起動して
 `/clock` を配信させておいてから**、ノードは `--bag` を付けずに起動する
@@ -139,12 +137,12 @@ jaxls が計算グラフに焼き込む FK 由来の定数が実行ごとに微�
 
 ```bash
 rosparam set /use_sim_time true
-rosbag play data/real/2026-09-17_session1/session1.bag --clock &
-python3 scripts/ros/run_camera_pipeline_test.py --auto-arm --no-wait-for-client
+rosbag play data/real/2026-10-15/trial1_side_by_side/camera_pipeline_2026-10-15_trial1_side_by_side.bag --clock &
+python3 scripts/ros/run_camera_pipeline_test.py --auto-arm --no-robot-interface --no-wait-for-client
 ```
 
 rosbag play の起動を `rospy.init_node` の直後・`HandshakePipelineNode` 構築の
-前に前倒しすれば解消するはずだが、コードはまだそうなっていない。
+前に前倒しすれば解消する見込み。
 
 ## 7. ノードを `SIGKILL` で止めない
 
