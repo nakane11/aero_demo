@@ -1121,9 +1121,29 @@ def _plan_from_start(robot, robot_arm, handshake, joint_positions, base_start,
     for joint, angle in zip(joint_list, q_start):
         joint.joint_angle(float(angle))
 
+    solve_start = time.time()
+    trajectory, cost = optimize_approach(
+        robot, robot_arm, joint_positions, handshake.get('offered_hand'),
+        initial_traj, solver)
+    candidate = record(make_candidate(
+        trajectory, 'optimized', 0, cost, time.time() - solve_start))
+    if candidate['verified'] or motion_margin(candidate) > motion_margin(best):
+        best = candidate
+    return best
+
+
+def optimize_approach(robot, robot_arm, joint_positions, offered_hand,
+                      initial_traj, solver):
+    """接近の軌道を jaxls で最適化して ``(trajectory, cost)`` を返す。``robot``
+    は台車を原点・腕を始点に置いた姿勢 (ほかの関節は押し込み姿勢) であること。
+    ``solver`` が ``optimize_approach`` を持つ (別プロセスで解く) ならそれに任せる。"""
+    if hasattr(solver, 'optimize_approach'):
+        return solver.optimize_approach(
+            robot, robot_arm, joint_positions, offered_hand, initial_traj)
+    link_list = getattr(robot, '{}arm_whole_body'.format(robot_arm)).link_list
     activation_distance = DEFAULT_COLLISION_ACTIVATION_DISTANCE
     world_obstacles = human_body_cylinder_obstacles(
-        joint_positions, hand=handshake.get('offered_hand'),
+        joint_positions, hand=offered_hand,
         activation_distance=activation_distance)
     collision_link_list = spik.collision_link_list_for_arm(robot)
     problem = build_problem(
@@ -1135,14 +1155,8 @@ def _plan_from_start(robot, robot_arm, handshake, joint_positions, base_start,
         collision_weight=100.0,
         self_collision_weight=100.0,
         **approach_problem_options(robot, robot_arm, collision_link_list))
-    solve_start = time.time()
     result = solver.solve(problem, initial_traj)
-    candidate = record(make_candidate(
-        result.trajectory, 'optimized', 0, float(result.cost),
-        time.time() - solve_start))
-    if candidate['verified'] or motion_margin(candidate) > motion_margin(best):
-        best = candidate
-    return best
+    return result.trajectory, float(result.cost)
 
 
 def _warmup_solver(robot, solver):

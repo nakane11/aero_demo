@@ -511,6 +511,8 @@ RESOLVE_MAX_LATERAL_LOSS = 0.05
 WORKER_WARMUP_TIMEOUT = 60.0
 # 別プロセス (裏の計画) が立ち上げ直後に横並び移動のバッチ IK を準備する腕の順。
 WORKER_WARMUP_ARMS = ('l', 'r')
+# 接近の軌道の最適化を解く常駐の別プロセスを 1 つずつ立ち上げる腕。
+OPTIMIZER_WARMUP_ARMS = ('l', 'r')
 
 # 最後まで押し込める候補が無いとき、押し込みを行けるところまで進めて人の手を
 # 待つ (最終目標までの残りが spik.PARTIAL_PRESS_MAX_REMAINING 以内の候補、待つ
@@ -846,6 +848,7 @@ class _DeferredSolver(object):
         self._solver = solver
         self._ready = threading.Event()
         self._ready.set()
+        self._remote = None
 
     def set_pending(self):
         self._ready.clear()
@@ -853,14 +856,36 @@ class _DeferredSolver(object):
     def set_ready(self):
         self._ready.set()
 
-    def solve(self, *args, **kwargs):
+    def set_remote(self, remote):
+        """接近の軌道の最適化を ``remote`` (``RemoteOptimizer``) で解く。"""
+        self._remote = remote
+
+    def _wait(self):
         if not self._ready.is_set():
             t0 = time.time()
             print('[motion] 軌道最適化の準備が終わるのを待っています...')
             self._ready.wait()
             print('[motion] 軌道最適化の準備を {:.1f} 秒待ちました。'.format(
                 time.time() - t0))
+
+    def solve(self, *args, **kwargs):
+        self._wait()
         return self._solver.solve(*args, **kwargs)
+
+    def optimize_approach(self, robot, robot_arm, joint_positions,
+                          offered_hand, initial_traj):
+        """接近の軌道の最適化 (``phm.optimize_approach``)。別プロセス
+        (``set_remote``) があればそこで解き、無い・落ちた・失敗したらこの
+        プロセスで解く。"""
+        if self._remote is not None:
+            out = self._remote.optimize_approach(
+                robot, robot_arm, joint_positions, offered_hand, initial_traj)
+            if out is not None:
+                return out
+        self._wait()
+        return phm.optimize_approach(
+            robot, robot_arm, joint_positions, offered_hand, initial_traj,
+            self._solver)
 
     def __getattr__(self, name):
         return getattr(self._solver, name)
@@ -874,25 +899,175 @@ def _palm_seed(palm):
     return zlib.crc32((np.round(np.asarray(values, dtype=np.float64), 4) + 0.0).tobytes())
 
 
-def _optimizer_warmup_child():
-    """軌道最適化の準備を行う別プロセスの本体 (spawn)。JAX の永続キャッシュへ
-    書くだけでよい。GIL 回避のため別プロセス。"""
+def _optimizer_worker_main(robot_arm, conn):
+    """腕 ``robot_arm`` の接近の軌道の最適化 (jaxls) を解く常駐の別プロセスの本体
+    (spawn)。本体で準備すると jaxls のトレースが GIL を握ってノードが止まり、
+    別プロセスで準備しても本体ではトレース (1 腕約 18 秒) が要るので、準備した
+    このプロセスで解く。
+
+    立ち上げたらその腕を準備して ('ready', 秒) を返す。その後に受けるもの
+    (``conn``): ('solve', job_id, 関節角, 人の骨格, 差し出した手, 初期軌道)、
+    ('quit',)。返すもの: ('done', job_id, 軌道, コスト)、('error', job_id, 説明)。
+    """
     import qprof
     qprof.install()  # MFIX_QPROF のときだけ (無ければ何もしない)
+    t0 = time.time()
     planner = HandshakePlanner(child=True)
-    phm.arms_down_angles(planner.robot, planner.robot.joint_list)
-    planner.warmup()
+    robot = planner.robot
+    phm.arms_down_angles(robot, robot.joint_list)
+    planner.warmup(arms=(robot_arm,))
+    conn.send(('ready', time.time() - t0))
+    while True:
+        try:
+            message = conn.recv()
+        except (EOFError, OSError):
+            break
+        if message[0] == 'quit':
+            break
+        _, job_id, angle_vector, joint_positions, offered_hand, initial_traj = \
+            message
+        try:
+            robot.newcoords(Coordinates())
+            robot.base_link.newcoords(Coordinates())
+            robot.angle_vector(angle_vector)
+            trajectory, cost = phm.optimize_approach(
+                robot, robot_arm, joint_positions, offered_hand, initial_traj,
+                planner._real_solver)
+            conn.send(('done', job_id, np.asarray(trajectory), float(cost)))
+        except Exception as e:  # noqa: BLE001 (本体が自分で解き直す)
+            conn.send(('error', job_id, '{}: {}'.format(type(e).__name__, e)))
     qprof.dump()  # multiprocessing の子は atexit を通らない
 
 
-def _spawn_optimizer_warmup():
-    """軌道最適化の準備の別プロセス (``_optimizer_warmup_child``) を立ち上げ、
-    ``(process, 立ち上げた時刻)`` を返す。"""
-    process = multiprocessing.get_context('spawn').Process(
-        target=_optimizer_warmup_child, name='optimizer-warmup', daemon=True)
-    t0 = time.time()
-    process.start()
-    return process, t0
+class OptimizerWorker(object):
+    """``_optimizer_worker_main`` の別プロセス (腕 1 つ) を持ち、最適化を頼んで
+    待つ。``on_ready(worker, ok)`` は準備が終わった (ok) か、準備の前に落ちた
+    ときに読み取りのスレッドから呼ぶ。"""
+
+    def __init__(self, robot_arm, on_ready=None):
+        context = multiprocessing.get_context('spawn')
+        self._conn, child = context.Pipe()
+        self.robot_arm = robot_arm
+        self._process = context.Process(
+            target=_optimizer_worker_main, args=(robot_arm, child),
+            name='optimizer-{}'.format(robot_arm), daemon=True)
+        self.start_time = time.time()
+        self._process.start()
+        child.close()
+        self._on_ready = on_ready
+        self.ready = False
+        self._cond = threading.Condition()
+        self._results = {}   # job_id -> message
+        self._next_id = 0
+        self._dead = False
+        self._solve_lock = threading.Lock()
+        threading.Thread(target=self._read,
+                         name='optimizer-{}-read'.format(robot_arm),
+                         daemon=True).start()
+
+    def alive(self):
+        return self._process.is_alive() and not self._dead
+
+    def _read(self):
+        while True:
+            try:
+                message = self._conn.recv()
+            except (EOFError, OSError):
+                with self._cond:
+                    self._dead = True
+                    self._cond.notify_all()
+                if not self.ready and self._on_ready is not None:
+                    self._on_ready(self, False)
+                return
+            if message[0] == 'ready':
+                self.ready = True
+                if self._on_ready is not None:
+                    self._on_ready(self, True)
+                continue
+            with self._cond:
+                self._results[message[1]] = message
+                self._cond.notify_all()
+
+    def solve(self, angle_vector, joint_positions, offered_hand, initial_traj):
+        """最適化を頼んで待ち、``(trajectory, cost)`` を返す (準備中なら準備の後に
+        解かれる)。別プロセスが落ちた・失敗したら None。"""
+        with self._solve_lock:
+            with self._cond:
+                if self._dead:
+                    return None
+                self._next_id += 1
+                job_id = self._next_id
+            try:
+                self._conn.send((
+                    'solve', job_id, np.asarray(angle_vector, dtype=np.float64),
+                    joint_positions, offered_hand, np.asarray(initial_traj)))
+            except (OSError, ValueError):
+                return None
+            with self._cond:
+                while job_id not in self._results and not self._dead:
+                    self._cond.wait(0.1)
+                message = self._results.pop(job_id, None)
+        if message is None:
+            return None
+        if message[0] == 'error':
+            print('[motion] 軌道最適化の別プロセス ({}腕) が失敗しました ({})。'
+                  'このプロセスで解きます。'.format(self.robot_arm, message[2]))
+            return None
+        return message[2], message[3]
+
+
+class RemoteOptimizer(object):
+    """腕ごとの ``OptimizerWorker`` で接近の軌道の最適化を解く
+    (``_DeferredSolver.set_remote`` に渡す)。腕ごとに並べて準備するので、
+    両腕の準備は 1 腕分の時間で済む。"""
+
+    def __init__(self, arms=None):
+        self._t0 = time.time()
+        arms = tuple(arms or OPTIMIZER_WARMUP_ARMS)
+        self._lock = threading.Lock()
+        self._pending = set(arms)
+        self._failed = []
+        self.workers = {arm: OptimizerWorker(arm, self._on_ready)
+                        for arm in arms}
+
+    def _on_ready(self, worker, ok):
+        with self._lock:
+            self._pending.discard(worker.robot_arm)
+            if not ok:
+                self._failed.append(worker.robot_arm)
+            done = not self._pending
+        if ok:
+            log_debug('[warmup] 軌道最適化の別プロセス ({}腕) の準備が立ち上げから '
+                      '{:.1f} 秒で済みました。'.format(
+                          worker.robot_arm, time.time() - worker.start_time))
+        if not done:
+            return
+        if self._failed:
+            print('[warmup] 軌道最適化の別プロセス ({}腕) が準備の前に終了しました。'
+                  'その腕はこのプロセスで解きます。'.format(
+                      '・'.join(self._failed)))
+        else:
+            print('[warmup] 軌道最適化の準備が別プロセスで完了しました '
+                  '({:.1f} 秒)。'.format(time.time() - self._t0))
+
+    def optimize_approach(self, robot, robot_arm, joint_positions,
+                          offered_hand, initial_traj):
+        """``robot`` の今の関節角 (台車は原点) で ``robot_arm`` の別プロセスに
+        解かせ、``(trajectory, cost)`` を返す (使えなければ None)。"""
+        worker = self.workers.get(robot_arm)
+        if worker is None or not worker.alive():
+            return None
+        t0 = time.time()
+        waiting = not worker.ready
+        if waiting:
+            print('[motion] 軌道最適化の別プロセス ({}腕) の準備が終わるのを'
+                  '待っています...'.format(robot_arm))
+        out = worker.solve(robot.angle_vector(), joint_positions, offered_hand,
+                           initial_traj)
+        log_debug('[motion] 軌道最適化を別プロセス ({}腕) で {:.1f} 秒で'
+                  '解きました{}。'.format(robot_arm, time.time() - t0,
+                                       ' (準備の待ちを含む)' if waiting else ''))
+        return out
 
 
 # 軌道最適化の準備の子プロセスは hover の IK を解かず、前の起動で同じ子が解いた押し込み
@@ -1248,13 +1423,13 @@ class HandshakePlanner(object):
     @staticmethod
     def start_background(background_optimizer):
         """別プロセス (裏の計画の ``TransitionWorker`` と、
-        ``background_optimizer`` なら軌道最適化の準備の子) を立ち上げて
-        dict(worker=, optimizer=) を返す。どちらも立ち上げに約 7 秒かかるので、
-        ノードは骨格推定・計画用のモデルを作る前に呼び、戻り値を
+        ``background_optimizer`` なら腕ごとの軌道最適化の ``RemoteOptimizer``)
+        を立ち上げて dict(worker=, optimizer=) を返す。どれも立ち上げに約 7 秒
+        かかるので、ノードは骨格推定・計画用のモデルを作る前に呼び、戻り値を
         ``start_worker``・``warmup`` に渡す。"""
         return dict(
             worker=TransitionWorker(),
-            optimizer=_spawn_optimizer_warmup() if background_optimizer else None)
+            optimizer=RemoteOptimizer() if background_optimizer else None)
 
     def start_worker(self, worker=None):
         """裏の計画 (寄せ) を解く別プロセスを使う。``worker`` は
@@ -1291,14 +1466,15 @@ class HandshakePlanner(object):
         pairs = spik.build_verification_pairs_for_model(robot)
         return robot, pairs
 
-    def warmup(self, background_optimizer=False, optimizer=None):
-        """左右の腕で IK と軌道最適化をダミー目標で解き、JAX のトレース・
-        コンパイルを済ませる。
+    def warmup(self, background_optimizer=False, optimizer=None,
+               arms=('l', 'r')):
+        """腕 ``arms`` (既定は左右) で IK と軌道最適化をダミー目標で解き、JAX の
+        トレース・コンパイルを済ませる。
 
         ``plan`` と引数を完全に一致させること (違うとキャッシュミス)。
-        ``background_optimizer`` なら軌道最適化は別プロセス
-        (``_optimizer_warmup_child``) で行い、最適化が要る計画だけが完了を待つ。
-        ``optimizer`` は ``start_background`` で立ち上げ済みのその子 (None なら
+        ``background_optimizer`` なら軌道最適化は腕ごとの常駐の別プロセス
+        (``RemoteOptimizer``) が準備して解き、本体では準備しない。
+        ``optimizer`` は ``start_background`` で立ち上げ済みのそれ (None なら
         ここで立ち上げる)。
         裏の計画の別プロセスがあれば、本体のモデルでは横並び移動を解かないので
         横並び移動のバッチ IK は本体では準備せず、別プロセス (立ち上げ直後に
@@ -1311,7 +1487,7 @@ class HandshakePlanner(object):
         random_state = np.random.get_state()
         np.random.seed(self._WARMUP_SEED)
         try:
-            self._warmup_body(background_optimizer, optimizer)
+            self._warmup_body(background_optimizer, optimizer, arms)
         finally:
             np.random.set_state(random_state)
 
@@ -1348,29 +1524,15 @@ class HandshakePlanner(object):
             label, time.time() - t0))
 
     def _start_optimizer_warmup_process(self, optimizer=None):
-        """軌道最適化の準備の別プロセス (``optimizer`` = 立ち上げ済みの
-        ``(process, 立ち上げた時刻)``、None ならここで立ち上げる) が終わったら
-        ``self.solver`` の待ちを解く監視スレッドを立てる (失敗でも解く)。"""
-        self.solver.set_pending()
-        process, t0 = (optimizer if optimizer is not None
-                       else _spawn_optimizer_warmup())
+        """接近の軌道の最適化を腕ごとの常駐の別プロセス (``optimizer`` =
+        立ち上げ済みの ``RemoteOptimizer``、None ならここで立ち上げる) で解く。
+        準備中に来た最適化はその別プロセスで準備の後に解かれる。"""
+        remote = optimizer if optimizer is not None else RemoteOptimizer()
+        self.solver.set_remote(remote)
+        self._optimizer_process = remote
 
-        def watch():
-            process.join()
-            if process.exitcode == 0:
-                print('[warmup] 軌道最適化の準備が別プロセスで完了しました '
-                      '({:.1f} 秒)。'.format(time.time() - t0))
-            else:
-                print('[warmup] 軌道最適化の別プロセスの準備が失敗しました '
-                      '(終了コード {})。最適化が要る人の最初の計画でコンパイル'
-                      'します。'.format(process.exitcode))
-            self.solver.set_ready()
-
-        threading.Thread(target=watch, name='optimizer-warmup-watch',
-                         daemon=True).start()
-        self._optimizer_process = process
-
-    def _warmup_body(self, background_optimizer=False, optimizer=None):
+    def _warmup_body(self, background_optimizer=False, optimizer=None,
+                     arms=('l', 'r')):
         """``warmup`` の本体 (乱数固定は呼び出し側が行う)。"""
         child = self.child
         # 裏の計画の別プロセスがあれば、横並び移動はそこでだけ解く (本体の
@@ -1391,6 +1553,8 @@ class HandshakePlanner(object):
         robot_arm_to_hand = {arm: hand
                              for hand, arm in spik.DEFAULT_ROBOT_ARM.items()}
         for robot_arm, label in (('l', '左'), ('r', '右')):
+            if robot_arm not in arms:
+                continue
             hand = robot_arm_to_hand[robot_arm]
             t0 = time.time()
             pose_path = _warmup_pose_path(robot_arm) if child else None
@@ -1450,8 +1614,9 @@ class HandshakePlanner(object):
         self._refine_initial_state = (None if self.refine_robot is None
                                       else spik.robot_state(self.refine_robot))
         if child:
-            print('[warmup] (子プロセス) 軌道最適化のトレース・コンパイルが'
-                  '済みました ({:.1f} 秒)。'.format(time.time() - warmup_t0))
+            print('[warmup] (子プロセス {}) 軌道最適化のトレース・コンパイルが'
+                  '済みました ({:.1f} 秒)。'.format(
+                      ''.join(arms), time.time() - warmup_t0))
             return
         if wait_worker:
             t0 = time.time()
