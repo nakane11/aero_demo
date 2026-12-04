@@ -5,8 +5,8 @@
 #   ssh -t leus@100.90.41.113 'IMAGES=1 bash ~/aero_perception/record.sh'  # カメラ画像も
 #
 # 細い回線 (sanshiro) では PC で /scan・/tf などを録ると、rosbag が別に購読する分
-# (約 3.8 Mbit/s) で回線が埋まり、/joint_states が数秒遅れて実機の動作が止まる
-# (12/03)。PC では record_camera_pipeline.launch remote:=true で PC のノードの
+# (約 3.8 Mbit/s) で回線が埋まり、/joint_states が数秒遅れて実機の動作が止まる。
+# PC では record_camera_pipeline.launch remote:=true で PC のノードの
 # 出力だけを録り、ロボットのトピックはここで録る。トピックは
 # launch/record_camera_pipeline.launch の camera_topics・robot_topics・exec_topics
 # と同じ (画像は IMAGES=1 のときだけ、カラー JPEG 30 Hz で約 6 MB/秒)。

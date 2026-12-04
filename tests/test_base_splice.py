@@ -66,8 +66,8 @@ def _base_peak_ratio(points, times, start_velocity):
 
 
 def test_time_list_within_limits_for_short_turning_segments():
-    # 接近の終わりのような短い区間で回りながら減速する列 (反復が収まらず、
-    # 以前は全区間を一律に延ばしていた形) でも、超えた区間だけ延ばした結果が
+    # 接近の終わりのような短い区間で回りながら減速する列 (反復が収まらない
+    # 形) でも、超えた区間だけ延ばした結果が
     # 上限内に収まる。
     rng = np.random.default_rng(0)
     for _ in range(20):

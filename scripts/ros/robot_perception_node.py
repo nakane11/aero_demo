@@ -17,8 +17,8 @@ Holistic の追跡のやり直し・ほかの人を塗る範囲・計画中 (検
 PC のノードが受ける /tf・/scan・/odom も、絞って ``~tf``・``~scan``・``~odom`` に
 出し直す (PC は ``--remote-perception`` のときこちらを受ける)。そのままでは /scan
 (40 Hz) が 2.4 Mbit/s、/tf が 0.7 Mbit/s、/odom (50 Hz) が 0.3 Mbit/s あり、sanshiro
-の回線 (DERP の中継で 1〜2 Mbit/s) を埋めて検出結果も /joint_states も数秒遅れた
-(12/03 実機)。/tf は odom -> base_link と map -> odom だけ毎回、地図の場所の印・
+の回線 (DERP の中継で 1〜2 Mbit/s) を埋めて検出結果も /joint_states も数秒遅れる。
+/tf は odom -> base_link と map -> odom だけ毎回、地図の場所の印・
 地図の階層は出さず、残り (腕・首のリンク) は ``RELAY_TF_RATE`` Hz に間引く
 (PC は関節角を /joint_states から得る)。/scan は ``RELAY_SCAN_RATE`` Hz に間引き、
 強度を落とす (scan から base_link までは /tf_static)。/odom は ``RELAY_ODOM_RATE``
@@ -81,7 +81,7 @@ RELAY_TF_EVERY = {('odom', 'base_link'), ('map', 'odom')}
 # と地図の階層 (eng8/6f>map など、名前に / を含む)。PC は使わない。
 RELAY_TF_DROP = re.compile(r'^map>(?!odom$)|>map$|/')
 # ~tf に出す腕・首などのリンクの変換の回数 [Hz] (PC は手先の位置の目安に最新を
-# 引くだけ)、~scan・~odom に出す回数 [Hz] (元は 40 Hz・50 Hz)。
+# 引くだけ)、~scan・~odom に出す回数 [Hz] (ロボットでは 40 Hz・50 Hz)。
 RELAY_TF_RATE = 2.0
 RELAY_SCAN_RATE = 10.0
 RELAY_ODOM_RATE = 20.0
@@ -166,7 +166,7 @@ class RobotPerceptionNode(object):
         # 組は処理するときに選ぶ: 直近のカラーと深度を数枚ずつ持ち、時刻の
         # 差が最も小さい組 (同じなら新しい方) を使う。ApproximateTimeSynchronizer
         # の最新の組は 0.1 秒までずれた深度と組むことがあり、動いている人の
-        # 関節の深度が背景に抜けて骨格が棄却される (12/02 の再生で確認)。
+        # 関節の深度が背景に抜けて骨格が棄却される。
         self._colors = collections.deque(maxlen=PAIR_BUFFER)
         self._depths = collections.deque(maxlen=PAIR_BUFFER)
         rospy.Subscriber(args.color_topic, color_type, self._on_color,

@@ -85,10 +85,10 @@ SIMULATED_DURATIONS = {
     STAGE_BASE_CORRECTION[0]: 1.0,
     STAGE_HOVER_SETTLE[0]: 0.5,
     STAGE_PRESS_REFINE[0]: 0.5,
-    # 押し込みの後、横並び移動を始めるまで (実機ノードの --side-by-side-delay の
-    # 既定 4 秒を、手を握るのと開始待ちに分ける)。
+    # 押し込みの後、横並び移動を始めるまで (実機ノードの SIDE_BY_SIDE_DELAY
+    # 4 秒を、手を握るのと開始待ちに分ける)。
     STAGE_GRASP[0]: 1.0,
     STAGE_TRANSITION_WAIT[0]: 3.0,
 }
-# 横並び移動の区間の時間の下限 (実機ノードの --side-by-side-segment-time の既定)。
+# 横並び移動の区間の時間の下限 (実機ノードと表示ツールのシミュレーションで共有)。
 TRANSITION_MIN_SEGMENT_TIME = 0.2

@@ -87,7 +87,7 @@ function Get-WslTick {
 function Is-Slewing($tick) { return ($null -ne $tick) -and ([math]::Abs($tick - 10000) -gt 100) }
 
 # WSLがWindowsへ引き戻されている最中は待つ。途中でntpdateすると引き戻しは予定の量まで
-# 続くので、今度は逆向きにずれる (10/30 実測で +4秒 → −4秒)。
+# 続くので、今度は逆向きにずれる (実測で +4秒 → −4秒)。
 # $QuietSec: Windowsを動かした直後は引き戻しが始まるまで約25秒かかるので、その間も待つ。
 function Wait-WslSettled([int]$QuietSec, [int]$TimeoutSec = 300) {
     $start = Get-Date
@@ -118,8 +118,8 @@ function Fix-Windows {
     w32tm /resync /rediscover | Out-Null
     w32tm /resync /force | Out-Null
     # w32time は小さいずれ (0.1 秒前後) を一気には直さず少しずつ進めるので、直後に
-    # 測ってもずれたまま (11/13 は 0.40 秒が 30 分で約 0.03 秒しか縮まなかった)。
-    # 残っていれば測ったずれの分だけ時計を直接動かす (2026-11-27)。
+    # 測ってもずれたまま (0.40 秒が 30 分で約 0.03 秒しか縮まなかった)。
+    # 残っていれば測ったずれの分だけ時計を直接動かす。
     $off = Get-WindowsSignedOffset
     if (($null -ne $off) -and ([math]::Abs($off) -gt $Threshold) -and ([math]::Abs($off) -lt $MaxStepSec)) {
         Write-Host ("Windows clock is still off by {0:N3} s after resync; stepping it" -f $off)
@@ -209,7 +209,7 @@ if (Is-Bad $win) {
     if (Is-Bad $win) {
         # WSLの時計はWindowsとの差が数秒を超えるとhv_utilsがWindowsへ合わせ直す (遅れは
         # 一気に、先行はtickを下げて約0.09秒/秒で)。Windowsがずれたまま WSL だけ ntpdate
-        # すると、実行中に元のずれへ戻っていく (2026-10-30 試行2)。なのでWSLには触らない。
+        # すると、実行中に元のずれへ戻っていく。なのでWSLには触らない。
         Write-Host 'after:'; Show 'Windows' $win
         Write-Host 'NG: Windows clock could not be fixed; WSL is left untouched (it follows Windows)'
         exit 1

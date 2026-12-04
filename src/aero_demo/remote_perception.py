@@ -8,7 +8,7 @@
 Hands・3D 化・見張りの PoseLandmarker までを行い、1 組ごとの結果を
 ``std_msgs/UInt8MultiArray`` (zlib で縮めた JSON) で送る。PC
 (run_camera_pipeline_test.py --remote-perception) は画像の代わりにこれを受け、
-平滑化・差し出しの判定・IK・計画を今までどおり行う。
+平滑化・差し出しの判定・IK・計画を行う。
 
 PC からロボットへは ``std_msgs/String`` (JSON) で、Hands を回すか・Holistic の
 追跡のやり直し・ほかの人を塗る範囲・計画中か を送る。

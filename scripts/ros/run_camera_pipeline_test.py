@@ -134,9 +134,8 @@ INITIAL_POSE_AXIS_RADIUS = 0.008
 DEFAULT_PLAYBACK_FPS = 40.0  # [waypoint/秒]
 
 # ARM 時に初期姿勢へ戻す時間は、最も大きく動く関節の角度を ARM_INITIAL_POSE_SPEED_DEG
-# で割った時間 (ARM_INITIAL_POSE_MIN_TIME〜ARM_INITIAL_POSE_MAX_TIME)。以前は常に
-# 10 秒で、初期姿勢の近くにいても 10 秒首の追従が止まった (12/03 実機)。
-# 15 deg/s は 10 秒で 150 度 (腕を下ろした姿勢などから戻す大きな動きでも以前並み)。
+# で割った時間 (ARM_INITIAL_POSE_MIN_TIME〜ARM_INITIAL_POSE_MAX_TIME。動かす間は首の
+# 追従が止まるので、初期姿勢の近くにいれば短くする)。15 deg/s なら 10 秒で 150 度。
 # どの関節も ARM_INITIAL_POSE_SKIP_DEG 未満なら動かさない。
 ARM_INITIAL_POSE_SPEED_DEG = 15.0  # [deg/s]
 ARM_INITIAL_POSE_MIN_TIME = 1.0  # [秒]
@@ -175,7 +174,7 @@ TRANSITION_RESOLVE_TIME_LIMIT = 6.0
 
 # 接近中の横並び移動が解けなかったときも、押し込みを解き直せたらその姿勢から
 # 横並び移動を解き直す (予備が無いので、握った後に最大この時間 [秒] 待つ。
-# 待ちは握って待つ時間 --side-by-side-delay と重なる)。
+# 待ちは握って待つ時間 SIDE_BY_SIDE_DELAY と重なる)。
 TRANSITION_RESOLVE_FALLBACK_WAIT = 4.0
 
 # 差し出しの確定に要る掌の静止時間 [秒]。スコアが OFFER_FAST_STILLNESS_SCORE
@@ -186,7 +185,7 @@ TRANSITION_RESOLVE_FALLBACK_WAIT = 4.0
 OFFER_FAST_STILLNESS_WINDOW = 0.3
 OFFER_FAST_STILLNESS_SCORE = 0.8
 
-# 計画の時間の上限 (--plan-time-limit) で切れて実機を動かせなかったときの発話。
+# 計画の時間の上限 (PLAN_TIME_LIMIT) で切れて実機を動かせなかったときの発話。
 SPEECH_TIMEOUT_FAIL_TEXT = ('ごめんなさい、考えるのに時間がかかってしまいました。'
                             'もう一度手を出してください')
 
@@ -196,7 +195,7 @@ SPEECH_TIMEOUT_FAIL_TEXT = ('ごめんなさい、考えるのに時間がかか
 HEAD_TRACK_PERIOD = 0.2  # [秒] 首の指令を見直す周期
 # 首の追従は ri.angle_vector() (呼んだ時刻より新しい /joint_states を最長 3 秒待つ)
 # ではなく、最後に届いた /joint_states を使う。細い回線では届くのが 0.1〜2 秒遅れ、
-# 待つたびに首の指令が止まった (12/03 実機)。これより古ければ (届いていない) 送らない。
+# 待つと首の指令が止まる。これより古ければ (届いていない) 送らない。
 HEAD_JOINT_STATES_MAX_AGE = 1.0  # [秒]
 HEAD_TRACK_TARGET_JOINTS = ('Neck', 'RShoulder', 'LShoulder', 'RHip', 'LHip')
 # 光軸と体幹のずれがこれ未満なら動かさない (カメラ揺れ防止)。
@@ -211,7 +210,7 @@ HEAD_SCAN_YAW_DEG = 60.0
 HEAD_SCAN_PITCH_OFFSETS_DEG = (0.0, 15.0)
 HEAD_SCAN_DWELL = 1.0  # [秒] 止まった各向きで骨格を検出する時間
 HEAD_SCAN_SPEED_DEG = 30.0  # [deg/s] 見渡すときの首の速さ
-# 条件付きの見渡し (複数人の見張りあり、--no-head-glance で無効): 選んだ人が
+# 条件付きの見渡し (複数人の見張りがあるとき): 選んだ人が
 # しばらく手を出さなければ (条件は MultiPersonWatcher が決める)、首を左右の端へ
 # 素早く振って元の人へ戻る (人が見えないときの見渡しより短い、約 5 秒)。
 HEAD_GLANCE_YAW_DEG = 60.0  # 端の首ヨー
@@ -491,7 +490,7 @@ PRESS_IN_FOLD_MAX_POSITION = nsp.FOLD_MAX_POSITION  # [m]
 PRESS_IN_FOLD_MAX_ANGLE = nsp.FOLD_MAX_ANGLE  # [rad]
 # 止まらない押し込みで台車のずれが織り込める上限を超えたとき、腕を hover で
 # 止めずにこの時間 [秒] かけてゆっくり hover へ向かわせ、その間に台車の補正と
-# 手の検出し直しを済ませて押し込みへ続ける (11/30 実機 4 試行で確かめた)。
+# 手の検出し直しを済ませて押し込みへ続ける。
 SLOW_HOVER_TIME = 3.0
 # 台車の補正が終わった後、手の検出し直し・押し込みの解き直し (実機で 0.5〜1.0
 # 秒) の間に腕が hover に着かないよう残す時間 [秒] と、腕がもう hover に着いた
@@ -2771,8 +2770,8 @@ class HandshakePipelineNode(object):
 
     def _check_remote_code(self, code):
         """ロボットのコードのハッシュ ``code`` がこの木と違えば知らせる (ロボットの
-        ハッシュが変わったときだけ表示する)。ハッシュを送らない古い版のノードは、
-        付いていない結果が ``3 * CODE_EVERY`` 組続いたら知らせる。"""
+        ハッシュが変わったときだけ表示する)。ハッシュを送らないノード (配った版が
+        古い) は、付いていない結果が ``3 * CODE_EVERY`` 組続いたら知らせる。"""
         if not code:
             self._remote_code_missing += 1
             if (self._remote_code_seen is None and self._remote_code_missing
@@ -5193,7 +5192,7 @@ class HandshakePipelineNode(object):
             self._set_activity(STAGE_GRASP)
             self._set_hand_grasp(True)
         self._say(self.speech['done'])
-        # 握って待つ時間 (--side-by-side-delay) は押し込みの指令が終わった時刻
+        # 握って待つ時間 (SIDE_BY_SIDE_DELAY) は押し込みの指令が終わった時刻
         # から数える (腕の追いつき待ちもこの中に入れる)。
         press_end_time = (self._press_motion_end
                           if self._press_motion_end is not None
@@ -5422,7 +5421,7 @@ class HandshakePipelineNode(object):
         (1 - k/N) 倍して各 waypoint に足し、終点で 0 (計画どおり) にする。
         解き直しの IK は手先が 10cm 程度しか違わなくても肘・腰を数十度変える
         ので、腕を下ろした姿勢に同じ差を足すと終点の手先が計画から大きくずれる
-        ため。各区間は ``--side-by-side-segment-time`` 秒以上かける。差を足した
+        ため。各区間は ``TRANSITION_MIN_SEGMENT_TIME`` 秒以上かける。差を足した
         角度は計画用ロボットの可動域 (``restrict_waist_range`` など実機で届く
         範囲) に収める。
         """
@@ -5553,8 +5552,8 @@ class HandshakePipelineNode(object):
     def _save_refine_failure(self, hand_frames, expected_position, candidates,
                              record):
         """押し込み直前の手の再検出に失敗したときの画像と ``record.json`` を保存する
-        (``--no-save-images`` なら画像は保存せず、各フレームの検出結果を
-        ``record.json`` に入れる)。"""
+        (``--no-save-images``・``--remote-perception`` なら画像は保存せず、各フレームの
+        検出結果を ``record.json`` に入れる)。"""
         root = (os.path.join(self.args.save_dir, 'refine_failures')
                 if self.args.save_dir else '/tmp/aero_demo_refine_failures')
         out_dir = os.path.join(root, time.strftime('%Y%m%d_%H%M%S'))
@@ -5651,8 +5650,8 @@ class HandshakePipelineNode(object):
 
     def _save_grasp_capture(self, hand_frames, record):
         """集めたフレームの元画像・深度 (16bit mm、欠損 0)・注釈画像と
-        ``record.json`` を保存する (``--no-save-images`` なら ``record.json``
-        だけ)。"""
+        ``record.json`` を保存する (``--no-save-images``・``--remote-perception`` なら
+        ``record.json`` だけ)。"""
         root = (os.path.join(self.args.save_dir, 'grasp_captures')
                 if self.args.save_dir else '/tmp/aero_demo_grasp_captures')
         out_dir = os.path.join(root, time.strftime('%Y%m%d_%H%M%S'))
@@ -5753,8 +5752,7 @@ class HandshakePipelineNode(object):
         sec, = self._limited_time_list(
             None, [[shift[0], shift[1], 0.0]], [BASE_CORRECTION_MIN_TIME])
         # ゆっくり hover へ向かっている腕が、台車を寄せて掌を検出し直す間に
-        # hover に着かないように (11/30 17:39 の試行で寄せと検出し直しに 1.7 秒
-        # かかり、腕が 0.5 秒止まった)。
+        # hover に着かないように (寄せと検出し直しに 1.7 秒かかることがある)。
         self._extend_slow_hover(sec + SLOW_HOVER_SHIFT_SETTLE
                                 + SLOW_HOVER_REFINE_TIME)
         before = self._odom_pose(self.ri.odom)
@@ -7095,7 +7093,7 @@ class HandshakePipelineNode(object):
             try:
                 points = self._scan_points(msg)
                 # スキャンの時刻は届いた時点で odom の TF より先にある (実機で
-                # 1〜22 ms、11/30) ので、すぐに引くと毎回外挿で失敗する。届く
+                # 1〜22 ms) ので、すぐに引くと毎回外挿で失敗する。届く
                 # まで少し待つ。
                 odom = self._strict_odom_pose(
                     msg.header.stamp, timeout=SCAN_ODOMETRY_TF_WAIT)
@@ -7801,8 +7799,8 @@ class HandshakePipelineNode(object):
         # ただし順につないだ照合が途中のスキャンを続けて odom の予測で埋めて
         # いれば (速く回っている間に照合が落ちたなど)、その間の odom のずれ
         # (回転中は実機より先行する) が残っているので、一度に合わせる照合が
-        # 通ればそちらを使う (以前と同じ)。1 件だけ埋めた程度ではずれはほぼ
-        # 残らず、人だかりで外れた一度の照合を選ぶほうが悪い (11/30 の合成)。
+        # 通ればそちらを使う。1 件だけ埋めた程度ではずれはほぼ残らず、人だかりで
+        # 外れた一度の照合を選ぶほうが悪い (閉ループの合成で確認)。
         chained = self._chained_scan_delta(start_odom)
         with self._scan_odometry_lock:
             odometry = self._scan_odometry
@@ -8198,7 +8196,7 @@ CLOCK_OFFSET_WARN_SEC = 0.1  # [秒] ロボットとの時計ずれがこれを�
 # [秒] 合わせても直らなかったとき、これを超えていたら起動を止める。問題が出たのは
 # 1 秒以上のずれ (短い台車のゴール 1〜2 秒が過去扱い、TF 待ちで処理が 4.6 Hz) で、
 # 0.1〜0.2 秒では出ていない。w32time は小さいずれを少しずつしか直さないので、
-# 0.1 秒を少し超えただけで止めると起動できない (11/27)。
+# 0.1 秒を少し超えただけで止めると起動できない。
 CLOCK_OFFSET_STOP_SEC = 0.3
 # カーネルの tick [us] の標準値と、これ以上外れていたら警告する幅。WSL では
 # Windows との差が数秒を超えると時計を Windows へ合わせ直し、WSL が先行して
@@ -8405,7 +8403,7 @@ def remote_perception_remaps(node):
     並び)。/scan はノードが ``NODE/scan`` を購読する.
 
     /tf (0.7 Mbit/s)・/scan (40 Hz、2.4 Mbit/s)・/odom (50 Hz、0.3 Mbit/s) をそのまま
-    受けると回線が埋まり、検出結果も /joint_states も数秒遅れる (12/03 実機)。ロボットの
+    受けると回線が埋まり、検出結果も /joint_states も数秒遅れる。ロボットの
     robot_perception_node.py が絞って出し直したものを受ける。実機の接続
     (AeroROSRobotInterface) が購読するコントローラの状態 (0.3 Mbit/s) は
     scikit-robot が保存するだけなので、誰も出さないトピックへ付け替えて受けない
@@ -8426,7 +8424,7 @@ def drop_action_feedback(ri):
     動いている間 6 つで 0.5 Mbit/s あり細い回線を埋めるが、scikit-robot も
     このノードも使わない。actionlib はフィードバックの送り手が status の送り手と
     同じノードかを wait_for_server で確かめる (付け替えや中継ではサーバ無しと
-    みなされ実機の操作が無効になった、12/03) ので、接続が済んでから外す
+    みなされ実機の操作が無効になる) ので、接続が済んでから外す
     (wait_for_server は接続のときだけ)。
     """
     clients = list(getattr(ri, 'controller_actions', []))

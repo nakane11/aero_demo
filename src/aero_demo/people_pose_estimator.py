@@ -268,7 +268,7 @@ class PeoplePoseEstimator(object):
         """``mask`` = dict(keep=bbox, boxes=[bbox, ...]) の ``boxes`` を黒く塗る.
 
         ``keep`` の中は塗らない (人が重なっても見る人は隠さない)。``boxes`` が
-        空なら元の画像をそのまま返す (1 人のときは今までと同じ入力)。
+        空なら元の画像をそのまま返す。
         """
         if not mask or not mask.get('boxes'):
             return bgr_img
@@ -412,7 +412,7 @@ class PeoplePoseEstimator(object):
         は人の縁や髪で抜けやすいので塗らない。近い画素から画像の幅の
         ``keep_margin`` 倍以内も塗らない: 指などの細い所は深度が背景の値に
         なりやすく、そのまま塗ると手が欠けて MediaPipe Hands が手を見つけ
-        なくなる (10/15 試行1 の bag で 27/54 → 0/54 フレーム。幅 3% の余白で
+        なくなる (実機の bag で 27/54 → 0/54 フレーム。幅 3% の余白で
         38/54)。速さのため ``step`` 画素おきの粗い格子で求めて広げる。
         ``max_depth`` が None か 0 以下、または深度とカラーの大きさが違えば
         元の画像をそのまま返す。

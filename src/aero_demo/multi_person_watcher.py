@@ -11,7 +11,7 @@ Holistic (``PeoplePoseEstimator``) は追跡モードで一度捕まえた人の
 2. ``PersonTracker``: 体幹の 3 次元位置 (深度があれば) か bbox の中心で、
    フレーム間の人に番号を振る。
 3. ``offer_candidate_score``: 体の骨格だけで「手を出していそうか」を 0〜1 で
-   付ける (手の点は使わない粗い値。確定は今までどおり Holistic と
+   付ける (手の点は使わない粗い値。確定は Holistic と
    ``OfferedHandSelector`` で行う)。
 4. ``TargetChooser``: 詳しく見る人を決める。ほかの人の候補スコアが今の人より
    明らかに高い状態が続けば切り替える。誰も手を出していなければ、正面の
@@ -60,7 +60,7 @@ class PoseWatcher(object):
     """PoseLandmarker で画像中の全員の体の骨格を取る (状態を持たない).
 
     PoseLandmarker は ``num_poses`` を増やしても画像全体ではほぼ 1 人しか
-    返さない (11/23 に実機の合成画像・CMU Panoptic で確認)。そこで見つけた人の
+    返さない (実機の合成画像・CMU Panoptic で確認)。そこで見つけた人の
     bbox を黒く塗って探し直すのを、新しい人が出なくなるまで (最大
     ``max_people`` 人) 繰り返す。1 回 30〜40 ms (960x540、full モデル)。
     """
@@ -165,8 +165,8 @@ def plausible_body(pixels, points_camera, intrinsics,
                    min_visibility=0.5):
     """肩幅・肩→腰の長さ [m] が人らしいか (測れなければ True).
 
-    PoseLandmarker は椅子やロボットにも骨格を付けることがある (11/23 の実機の
-    録画で PR2・椅子)。長さは画像上の長さを体幹 4 点の深度の下側の中央値
+    PoseLandmarker は椅子やロボットにも骨格を付けることがある (実機の録画で
+    PR2・椅子)。長さは画像上の長さを体幹 4 点の深度の下側の中央値
     (小さい方から 2 番目) で m にする。肩・腰は体の縁で深度が背景に抜け
     やすく (横向きの人は 4 点中 2 点が抜けた)、背景は人より奥にあるため。
     """
@@ -209,7 +209,7 @@ HEIGHT_JOINTS = ('Nose', 'LShoulder', 'RShoulder')
 def upper_body_height(points):
     """鼻・両肩のうち深度で測れた点の高さ [m] の最大 (床が z=0 の座標系).
 
-    測れた点が無ければ None。11/24 の実機の録画では、立った人は肩 1.13〜
+    測れた点が無ければ None。実機の録画では、立った人は肩 1.13〜
     1.22 m、椅子などの誤検出は肩 0.62 m 以下か深度が無かった。
     """
     heights = [float(points[n][2]) for n in HEIGHT_JOINTS if n in points]
@@ -566,7 +566,7 @@ class MultiPersonWatcher(object):
 
     Holistic には切り出しではなく、ほかの人を黒く塗った画像全体を渡す
     (切り出す範囲が動くと Holistic の追跡がずれて骨格が崩れるため。
-    11/23 に実機の録画で、範囲の飛びで誤って差し出しが確定するのを確認)。
+    範囲が飛ぶと誤って差し出しが確定する)。
 
     条件付きの見渡し: ``glance_enabled`` の間、今の人が ``glance_quiet`` 秒
     手を出しかけずにいたら ``glance_request`` を立てる。首を動かす側が
@@ -749,7 +749,7 @@ class MultiPersonWatcher(object):
                             for tr in self.tracker.tracks.values()) <= 1:
             # 見えているのが 1 人だけなら Holistic は作り直さなくてもその人を
             # 見る。見失った同じ人が離れた所で見つかり直したときに作り直して、
-            # 本命の確定を遅らせない (11/24 の実機で 1 人なのに作り直した)。
+            # 本命の確定を遅らせない。
             switched = False
         self._last_target_box = None if target is None else list(target.box)
         suppressed = self._suppressed_boxes(t)

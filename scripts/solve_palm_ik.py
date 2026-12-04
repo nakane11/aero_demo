@@ -97,8 +97,8 @@ HUMAN_FRONT_DISTANCE = 3.0  # [m]
 
 # 差し出された掌 1 回に対する計画 (IK -> 接近の軌道計画 -> 動く前に確保する
 # 横並び移動) 全体の時間の上限 [秒]。超えたら残りの探索をやめる。実機ノード
-# (run_camera_pipeline_test.py --plan-time-limit) と合成 (solve_palm_ik.py・
-# plan_handshake_motion.py の --plan-time-limit) で共有する。
+# (run_camera_pipeline_test.py) と合成 (solve_palm_ik.py・plan_handshake_motion.py)
+# で共有する。
 PLAN_TIME_LIMIT = 5.0
 
 # 台車の可動域の半幅 (人物の立ち位置中心)。
