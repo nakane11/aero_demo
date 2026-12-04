@@ -906,7 +906,7 @@ class HandshakeViewer(object):
             # ROS は実機・rosbag のときだけ使う (合成骨格は source 無しで動かす)。
             sys.path.insert(0, os.path.join(_THIS_DIR, 'ros'))
             from handshake_viewer_ros import RosBridge
-            self.bridge = RosBridge(joint_states_topic=args.joint_states_topic)
+            self.bridge = RosBridge()
         self.source = None
         if not args.ros:
             skeleton_dir, handshake_dir, motion_dir = input_dirs(args)
@@ -1011,8 +1011,8 @@ class HandshakeViewer(object):
             self.scene.set_smpl(None, None, None)
 
     def show(self):
-        self.viewer.show(open_browser=not self.args.no_open_browser)
-        viewer_nav.wait_for_client(self.viewer, self.args.client_wait_timeout)
+        self.viewer.show(open_browser=True)
+        viewer_nav.wait_for_client(self.viewer)
         if self.source is not None:
             with self._plan_lock:
                 self._set_plan(self.source.load(0))
@@ -1165,8 +1165,8 @@ class HandshakeViewer(object):
             info.append('記録の再生 {:.1f} / {:.1f} 秒'.format(
                 replay_t, recording.duration))
         if angles is None:
-            notes.append('({} が届いていないため、ロボットは初期姿勢で表示)'
-                         .format(self.args.joint_states_topic))
+            notes.append('(/joint_states が届いていないため、ロボットは初期姿勢'
+                         'で表示)')
         self.status_panel.set_state(stage, info, '\n\n'.join(notes))
         if live:
             self.status_panel.set_image(*self.bridge.image())
@@ -1286,8 +1286,6 @@ def build_arg_parser():
     parser.add_argument(
         '--ros', action='store_true',
         help='実機・rosbag: 実機ノードの状態と実機の姿勢を表示する (ROS が要る)。')
-    parser.add_argument('--joint-states-topic', type=str,
-                        default='/joint_states')
     parser.add_argument(
         '--log', type=str, default=None,
         help='bag と一緒に保存した実機ノードのログ (person_NN.log)。指定すると '
@@ -1311,8 +1309,6 @@ def build_arg_parser():
         default=os.path.expanduser(
             '~/SMPL_python_v.1.0.0/smpl/models/'
             'basicModel_f_lbs_10_207_0_v1.0.0.pkl'))
-    parser.add_argument('--client-wait-timeout', type=float, default=30.0)
-    parser.add_argument('--no-open-browser', action='store_true')
     return parser
 
 

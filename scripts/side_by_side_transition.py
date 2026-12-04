@@ -8,7 +8,7 @@
   動かしながら、台車を人と前後ずれ 0・同じ向きの位置へ動かし上体を起こす
   (移動先は台車も動かすバッチ IK、``solve_goal_candidates``)。腕は押し込み時と
   同じ解の枝に限る。waypoint は人の腕・握りの向き・台車を補間して解き直す。
-- 上半身 (body_link) は ``UPPER_BODY_REFERENCE`` (既定は台車の前方向) から
+- 上半身 (body_link) は台車の前方向から
   ``UPPER_BODY_LIMIT_DEG`` 以内、首は人と同じ前方を見る (``forward_gaze_point``)。
   移動先の台車の向きは人の正面から ``GOAL_YAW_MARGIN_DEG`` 以内で、前を向くのは
   前進前のその場回転に任せる。
@@ -56,41 +56,31 @@ LOWERED_ARM_GROUPS = tuple(
 LOWERED_PALM_FACINGS = ('inward', 'forward', 'backward')
 LOWERED_TARGET_COUNT = 3
 
-# 移動先のバッチ IK の目標の作り方。'per_angle' は上腕の角度ごとに 3 つとも
-# 同じ下ろし方 (初期値を 3 倍に使う)、'group' は組の 3 つの角度を 1 バッチで
-# 解く。'group' は障害物が目標の間で共有されるので、低い下ろし方の目標も
-# 高い下ろし方の上腕を避け、低い下ろし方が解けにくい。
-LOWERED_ARM_BATCHES = ('per_angle', 'group')
-LOWERED_ARM_BATCH = 'per_angle'
-
-# 'per_angle' のとき、同じ上腕の角度・脇の開きで掌の向きだけが違う下ろし方を、
+# 移動先のバッチ IK は上腕の角度ごとに、3 つとも同じ下ろし方を目標にして解く
+# (初期値を 3 倍に使う。組の 3 つの角度を 1 バッチで解くと、障害物が目標の間で
+# 共有されて低い下ろし方の目標も高い下ろし方の上腕を避け、解けにくい)。
+# 同じ上腕の角度・脇の開きで掌の向きだけが違う下ろし方を、
 # PALM_FACING_ORDER の順に最大 LOWERED_TARGET_COUNT 個まとめて 1 回のバッチ IK
 # で解き、人ごとのキャッシュ (_person_cache) に置く (試す順は変えない)。上腕は
 # 同じなので障害物の共有で低い下ろし方が解けなくなることはない。ただし人の
 # 前腕・手の甲の障害物 (_forearm_obstacle_slots) も全目標で共有され、手の甲は
 # 掌の向きで違うので、ある向きの掌を握る手が別の向きの手の甲に当たって解けない
-# ことがある (下の GOAL_UNBUNDLED_RETRY)。バッチ IK の
+# ことがある (下の GOAL_UNBUNDLED_RETRY_TIME_LIMIT)。バッチ IK の
 # 時間は初期値の数よりも呼び出しの回数で決まる。目標 1 つあたりの初期値は
 # GOAL_BUNDLE_ATTEMPTS_PER_POSE。まとめないときもこの数で解き、バッチ IK の形を
 # 1 つにする (形が増えると warmup のコンパイルが実機ノードで約 20 秒延びる)。
-GOAL_BUNDLE_FACINGS = True
 GOAL_BUNDLE_ATTEMPTS_PER_POSE = 128
 # 横並びまで進んだ解が 1 つも無いときだけ、向きの違う下ろし方とまとめて解いた
 # 下ろし方を、まとめずに解き直す (_plan_transition)。解き直しは
 # GOAL_UNBUNDLED_RETRY_TIME_LIMIT [秒] と呼び出し元の締め切りの早い方で打ち切る。
-# 横並びまで解ける試行は解き直さないので、結果・時間は変わらない。
-GOAL_UNBUNDLED_RETRY = True
 GOAL_UNBUNDLED_RETRY_TIME_LIMIT = 4.0
 # 段階 1 の下ろし方ごとの結果 (経路まで) を人ごとのキャッシュに置き、同じ人の
 # 計画で再利用する (実機ノードは、動く前に確保した計画で試した下ろし方を、
 # 動作中に裏で解く計画 refine_transition で解き直さない)。
-GOAL_REUSE_OUTCOMES = True
 # 横並びまで進んだ計画の中で掌が一番低いものより LOWERED_HEIGHT_TOLERANCE を
 # 超えて高い下ろし方は、選ばれない (_low_arm_results) ので解かない。
-PRUNE_HIGH_LOWERINGS = True
 # 下ろした掌で人の手首が目安に収まる握りの向きが 1 つも無い下ろし方は、移動先
 # がすべて fix_goal_wrist で捨てられるので、バッチ IK の前に打ち切る。
-GOAL_PRECHECK_WRIST = True
 
 # 腕を下ろす途中で上腕を外へ膨らませる角度 [度] (両端の姿勢は変えない)。
 # 前腕が人の腰・太ももに近づくのをよける。
@@ -148,7 +138,7 @@ GOAL_FRONT_OFFSET_WEIGHT = 100.0
 # 移動先のコストで、台車の人からの横の距離が GOAL_LATERAL_TARGET [m] を超えた
 # 分 [m] に掛ける重み (遠くへ離れてから寄せで戻る動きを避ける)。0 で無効。
 # 段階 1 の移動先は腕の枝の制限で人の近くの解がほとんど無く効かないので使わない
-# (MERGE_APPROACH で対処)。
+# (寄せの後に押し込み姿勢から解き直す ``_direct_to_approach_end`` で対処)。
 GOAL_LATERAL_WEIGHT = 0.0
 GOAL_LATERAL_TARGET = 0.6
 GOAL_FACING_YAW_WEIGHT = spik.DEFAULT_FACING_YAW_WEIGHT
@@ -158,11 +148,9 @@ GOAL_LEG_OFFSET_WEIGHT = 10.0
 GOAL_CROUCH_WEIGHT = 30.0
 # 移動先のコストで、腰の前傾 (waist_p が正) [rad] の二乗に掛ける重み。
 GOAL_BOW_WEIGHT = 0.0
-# 腰 (脚) を押し込み終了時より上げないか: 'strict' は移動先の候補を
-# 腰が押し込み終了時以下 (許容 GOAL_LEG_RISE_TOLERANCE) に絞り、経路の脚の IK
-# も腰が高くなる側へ動かさない。'fallback' は候補が全滅するときだけ絞らない。
-GOAL_LEG_RISE = 'strict'
-GOAL_LEG_RISE_MODES = ('strict', 'fallback')
+# 腰 (脚) を押し込み終了時より上げない: 移動先の候補を腰が押し込み終了時以下
+# (許容 GOAL_LEG_RISE_TOLERANCE) に絞り、経路の脚の IK も腰が高くなる側へ
+# 動かさない。
 GOAL_LEG_RISE_TOLERANCE = spik.LEG_RISE_ALLOW  # [m]
 # 経路の各 waypoint で、腰が直前より高くなってよい許容 [m]。
 PATH_LEG_RISE_TOLERANCE = spik.LEG_RISE_ALLOW
@@ -199,16 +187,13 @@ GOAL_BRANCH_JOINT_RANGE_DEG = 60.0
 GOAL_BRANCH_JOINTS = ('{}_shoulder_y_joint', '{}_wrist_y_joint')
 
 # --- 上半身・台車の向き・台車と脚の距離・寄せ (段階 2) ----------------------
-# 横並び (と寄せ) の間、上半身 (body_link の +x) を UPPER_BODY_REFERENCE の
-# 向きから ±UPPER_BODY_LIMIT_DEG に収める。'base' は台車の前方向 (前進前の
-# その場回転で台車が前を向いたとき、上半身も前を向く)、'human' は人の正面。
-# 移動先は範囲外の候補を捨て、ずれの二乗に
+# 横並び (と寄せ) の間、上半身 (body_link の +x) を台車の前方向から
+# ±UPPER_BODY_LIMIT_DEG に収める (前進前のその場回転で台車が前を向いたとき、
+# 上半身も前を向く)。移動先は範囲外の候補を捨て、ずれの二乗に
 # UPPER_BODY_WEIGHT [1/rad^2] を掛けたコストを足す。経路の IK は、始点の
 # 上半身が範囲内 (UPPER_BODY_START_SLACK_DEG まで超えていても範囲内とみなす)
 # なら全体を、範囲外なら移動先だけを範囲に絞る (押し込み姿勢から出る途中の
 # 腰ヨーを絞ると、腕が掌に届かず経路が序盤で止まる)。
-UPPER_BODY_REFERENCES = ('base', 'human')
-UPPER_BODY_REFERENCE = 'base'
 UPPER_BODY_LIMIT_DEG = 20.0
 UPPER_BODY_WEIGHT = 100.0
 UPPER_BODY_START_SLACK_DEG = 3.0
@@ -250,7 +235,6 @@ APPROACH_MAX_GOAL_TRIES = 6
 # 寄せの移動先を、試す窓をすべて合わせた範囲の 1 回のバッチ IK で解き、
 # 近い窓から順にその窓に入る候補を試す (窓ごとに解くと寄せ 1 回に 4〜5 回)。
 # そのときの目標 1 つあたりの初期値の数 (目標は 3 つとも同じ掌)。
-APPROACH_SINGLE_BATCH = True
 APPROACH_SINGLE_BATCH_ATTEMPTS = 128
 # 寄せながら台車を人の正面へ回す (人の手は動かさず、回転の分は腕で受ける)。
 # 移動先の台車の向きを人の正面から ±APPROACH_END_YAW_DEG に絞り、前進前の
@@ -338,17 +322,12 @@ def luba_limit(key, positive):
 # 向きから押し込み時の握りの向きで逆算する (``hand_on_robot``)。前腕
 # (HumanArm の肘 -> 手首) に対する手の曲げを、掌屈 (+)・背屈 (-)、撓屈 (+)・
 # 尺屈 (-)、押し込み時からの前腕のひねりに分ける (``human_wrist_angles``)。
-# HUMAN_WRIST_CHECK: 'hand_fixed' はこの角度が目安を超える移動先を捨て、
-# 経路はその手前で止める。'turn_cap' は握りの向きの押し込み時からの変化が
-# HUMAN_TURN_CAP_DEG を超えるものを同じく扱う (簡易版)。'off' は見ない。
-HUMAN_WRIST_CHECKS = ('hand_fixed', 'turn_cap', 'off')
-HUMAN_WRIST_CHECK = 'hand_fixed'
+# この角度が目安を超える移動先を捨て、経路はその手前で止める。
 # 手首の目安も LUBA の最後の段階の始まり (撓屈 30・尺屈 20・掌屈 60・背屈 45)。
 HUMAN_WRIST_RADIAL_MAX_DEG = luba_limit('wrist_deviation', True)
 HUMAN_WRIST_ULNAR_MAX_DEG = luba_limit('wrist_deviation', False)
 HUMAN_WRIST_FLEX_MAX_DEG = luba_limit('wrist_flexion', True)
 HUMAN_WRIST_TWIST_MAX_DEG = LOWERED_TWIST_MAX_DEG
-HUMAN_TURN_CAP_DEG = 20.0
 # 押し込み時にすでにこれ以上曲がっている成分は、押し込み時の値 + この余裕
 # [度] までを許す (骨格・掌の推定の手首の曲げは誤差が大きく、押し込み直後で
 # 止まらないように)。
@@ -361,14 +340,12 @@ HUMAN_WRIST_EXT_MAX_DEG = luba_limit('wrist_flexion', False)
 # 前腕の回内・回外 (``human_arm_joint_angles``)。人の肩・肘・掌の向きは下ろし方
 # (``HumanArm.lowering_pose``) だけで決まり、ロボットの姿勢に依らない (ロボット
 # の握りの向きは掌の法線まわりなので前腕のひねりも変えない) ので、
-# HUMAN_ARM_CHECK が 'on' なら、腕を下ろす途中 (HUMAN_ARM_CHECK_SAMPLES 点) で
-# 目安を超える下ろし方をバッチ IK の前に外す。押し込み時にすでに超えている
+# 腕を下ろす途中 (HUMAN_ARM_CHECK_SAMPLES 点) で目安を超える下ろし方を
+# バッチ IK の前に外す。押し込み時にすでに超えている
 # 成分は、手首と同じく押し込み時の値 + HUMAN_ARM_PRESS_SLACK_DEG までを、腕を
 # 下ろす割合 s に比例して減らしながら許す。目安は LUBA (Kee & Karwowski 2001)
 # で可動域の端を含む最後の段階の始まり (可動域のおよそ 3/4、不快度の増え方が
 # 一番大きい境目。docs/human_joint_angle_references.md)。
-HUMAN_ARM_CHECKS = ('on', 'off')
-HUMAN_ARM_CHECK = 'on'
 HUMAN_ARM_CHECK_SAMPLES = 10
 HUMAN_ARM_PRESS_SLACK_DEG = 5.0
 # (成分, (負の側の目安, 正の側の目安))。None は見ない。肩 伸展 60 / 屈曲 150、
@@ -382,21 +359,16 @@ HUMAN_ARM_LIMITS_DEG = collections.OrderedDict(
 # 人の項 (``sbs_human_term``) の 11 成分の 2 乗和を、人の掌 (位置・人の手の
 # 向き) から求めて使う。下ろし方・掌の向きを、下ろしきった掌の人の項の小さい
 # 順に試し、計画を選ぶ鍵 (``_result_key``) で寄せ後の横の距離が 2 cm 刻みで
-# 同じなら人の項の小さい方を選ぶ。
-# COMFORT_ARM: 人の項の関節角をどの腕で測るか。'skeleton' は
-#   ``HumanArm`` の肘・手首 (下ろし方で決まる腕) をそのまま使う。'develop' は
-#   掌から求め直す (手首は掌から 4.1 cm、肘は 2 リンクの規則。``arm_mode``
-#   で渡す)。
-COMFORT_ARM = 'skeleton'
+# 同じなら人の項の小さい方を選ぶ。関節角は ``HumanArm`` の肘・手首 (下ろし方で
+# 決まる腕) で測る。
 _COMFORT_PERSON = {}
 
 
-def comfort_total(joints, hand, palm_pos, hand_rot, elbow=None, wrist=None,
-                  arm_mode=None):
+def comfort_total(joints, hand, palm_pos, hand_rot, elbow=None, wrist=None):
     """人の掌 ``palm_pos``・人の手の向き ``hand_rot`` (列が指先・法線・指先 x
     法線) の人の項 (11 成分) の ``(2 乗和, 成分の配列)``。
-    ``arm_mode`` (既定 ``COMFORT_ARM``) が 'skeleton' で ``elbow``・``wrist``
-    (世界座標) があれば、その腕で関節角を測る。"""
+    ``elbow``・``wrist`` (世界座標) があればその腕で関節角を測る (無ければ
+    手首は掌から 4.1 cm、肘は 2 リンクの規則)。"""
     import sbs_human_term as ht
     key = (id(joints), hand)
     entry = _COMFORT_PERSON.get(key)
@@ -411,8 +383,7 @@ def comfort_total(joints, hand, palm_pos, hand_rot, elbow=None, wrist=None,
     pos, rot = ht.canonical(np, np.asarray(palm_pos, dtype=np.float64),
                             np.asarray(hand_rot, dtype=np.float64), p)
     elbow_n = wrist_n = None
-    if ((arm_mode or COMFORT_ARM) == 'skeleton' and elbow is not None
-            and wrist is not None):
+    if elbow is not None and wrist is not None:
         basis = p['human_basis'].reshape(3, 3)
         length = p['human_length'][0]
         elbow_n = basis @ (np.asarray(elbow, dtype=np.float64)
@@ -433,12 +404,12 @@ def comfort_hand_rot(palm_pos, palm_rot, turn_deg, press_turn, robot_arm):
                          press_turn, robot_arm)
 
 
-def waypoint_comfort(joints, hand, wp, press_turn, robot_arm, arm_mode=None):
+def waypoint_comfort(joints, hand, wp, press_turn, robot_arm):
     """横並び移動の waypoint ``wp`` の人の項 (2 乗和, 成分)。"""
     arm = wp['human_arm']
     return comfort_total(joints, hand, arm['palm_position'], comfort_hand_rot(
         arm['palm_position'], np.asarray(arm['palm_rot']), wp['turn_deg'],
-        press_turn, robot_arm), arm.get('elbow'), arm.get('wrist'), arm_mode)
+        press_turn, robot_arm), arm.get('elbow'), arm.get('wrist'))
 
 
 def result_comfort(result, joints):
@@ -477,10 +448,8 @@ HUMAN_ARM_ROTATION_MIN_ELBOW_DEG = 20.0
 # 掌の接触面は含まない) を、ロボットの差し出す腕から OFFERED_HAND_CLEARANCE 離す。
 # 検証は肘・前腕・手首 (``spik.FOREARM_CHECK_LINKS``)、バッチ IK は前腕・手首
 # (``TRANSITION_FOREARM_LINKS``、precontact の最適化と同じく肘は入れない)。
-# FOREARM_PRESS_ALLOWANCE なら、押し込み時にすでにそれより近い分は、腕を下ろす
-# 割合 s に比例して減らしながら許す (s=1 で OFFERED_HAND_CLEARANCE)。
-HUMAN_FOREARM_OBSTACLE = True
-FOREARM_PRESS_ALLOWANCE = True
+# 押し込み時にすでにそれより近い分は、腕を下ろす割合 s に比例して減らしながら
+# 許す (s=1 で OFFERED_HAND_CLEARANCE)。
 # 押し込み時の距離から許す余裕 [m] (IK の解の揺れで最初の waypoint が押し込み
 # 時よりわずかに近づいても止めないように)。
 FOREARM_PRESS_SLACK = 0.005
@@ -1428,12 +1397,6 @@ LEG_JOINT_NAMES = ('ankle_joint', 'ankle_joint_mimic', 'knee_joint',
 # まわりだけ自由)。
 FREE_TURN_ROTATION_MASK = (1, 0, 1)
 
-# 横並び移動の IK で握りの向きを自由にするか (False なら
-# GOAL_TURN_DEG_GROUPS の角度に固定)。バッチ IK の回転の拘束が違うので別に
-# コンパイルされる (warmup_batch_ik)。
-GOAL_FREE_TURN = True
-
-
 def _rotation_mask(free_turn):
     return normalize_mask(list(FREE_TURN_ROTATION_MASK) if free_turn
                           else True)
@@ -1499,15 +1462,12 @@ def _upper_body_limit(human_yaw):
         _UPPER.human_yaw, _UPPER.path = before
 
 
-def upper_body_deviation(robot, human_yaw):
-    """上半身 (body_link の +x) の向きのずれ [rad] (反時計回りが正)。
-    ``UPPER_BODY_REFERENCE`` が 'base' なら台車 (base_link の +x) から、
-    'human' なら人の正面 ``human_yaw`` [rad] から。"""
+def upper_body_deviation(robot):
+    """上半身 (body_link の +x) の台車 (base_link の +x) からの向きのずれ [rad]
+    (反時計回りが正)。"""
     x = robot.body_link.worldrot()[:, 0]
-    if UPPER_BODY_REFERENCE == 'base':
-        b = robot.base_link.worldrot()[:, 0]
-        return _wrap(math.atan2(x[1], x[0]) - math.atan2(b[1], b[0]))
-    return _wrap(math.atan2(x[1], x[0]) - human_yaw)
+    b = robot.base_link.worldrot()[:, 0]
+    return _wrap(math.atan2(x[1], x[0]) - math.atan2(b[1], b[0]))
 
 
 def _waist_sign(robot):
@@ -1515,10 +1475,10 @@ def _waist_sign(robot):
     key = id(robot)
     if key not in _WAIST_SIGNS:
         before = robot.angle_vector().copy()
-        d0 = upper_body_deviation(robot, 0.0)
+        d0 = upper_body_deviation(robot)
         robot.waist_y_joint.joint_angle(
             float(robot.waist_y_joint.joint_angle()) + 0.1)
-        d1 = upper_body_deviation(robot, 0.0)
+        d1 = upper_body_deviation(robot)
         robot.angle_vector(before)
         _WAIST_SIGNS[key] = 1.0 if _wrap(d1 - d0) > 0.0 else -1.0
     return _WAIST_SIGNS[key]
@@ -1535,7 +1495,7 @@ def _restrict_waist_for_upper_body(robot):
     lo0, hi0 = joint.min_angle, joint.max_angle
     limit = math.radians(UPPER_BODY_LIMIT_DEG)
     w = float(joint.joint_angle())
-    cur = upper_body_deviation(robot, _UPPER.human_yaw)
+    cur = upper_body_deviation(robot)
     sign = _waist_sign(robot)
     a = w + sign * (-limit - cur)
     b = w + sign * (limit - cur)
@@ -1764,7 +1724,7 @@ class TransitionChecker(object):
 
     def set_press(self, robot, arm):
         """``robot`` の今の姿勢 (押し込み姿勢) と押し込み時の人の腕 ``arm``
-        で、前腕・手の甲までの距離を測って覚える (``FOREARM_PRESS_ALLOWANCE``)。"""
+        で、前腕・手の甲までの距離を測って覚える (``forearm_limits`` 用)。"""
         self.press_forearm = self.forearm_clearances(
             robot, arm, cull_distance=spik.OFFERED_HAND_CLEARANCE * 2.0)
 
@@ -1774,7 +1734,7 @@ class TransitionChecker(object):
         (``FOREARM_PRESS_SLACK`` の余裕を足す) は、``s`` に比例して減らしながら
         許す。"""
         need = spik.OFFERED_HAND_CLEARANCE
-        if not FOREARM_PRESS_ALLOWANCE or self.press_forearm is None:
+        if self.press_forearm is None:
             return need, need
         keep = 1.0 - min(1.0, max(0.0, s))
         return tuple(need - keep * max(0.0, need - (press - FOREARM_PRESS_SLACK))
@@ -1823,14 +1783,14 @@ class TransitionChecker(object):
         """``robot`` の今の姿勢を、人の骨格 ``joint_positions`` に対して
         検証し、問題があればその説明、無ければ ``None`` を返す。人の腕
         ``arm`` (``HumanArm.pose``、腕を下ろす割合 ``s`` 付き、無ければ 1) を
-        与え ``HUMAN_FOREARM_OBSTACLE`` なら、前腕・手の甲からも
-        ``forearm_limits`` だけ離れているかを見る。"""
+        与えると、前腕・手の甲からも ``forearm_limits`` だけ離れているかを
+        見る。"""
         dist, pair = spik.collision_pairs_min_distance(
             robot, self.self_pairs, None, return_pair=True)
         if dist < -self.tolerance:
             return '自己干渉 {:.3f} m ({} x {})'.format(
                 -dist, *spik.collision_pair_name(pair))
-        if arm is not None and HUMAN_FOREARM_OBSTACLE:
+        if arm is not None:
             clearances = self.forearm_clearances(robot, arm)
             if clearances is not None:
                 limits = self.forearm_limits(arm.get('s', 1.0))
@@ -1854,18 +1814,11 @@ class TransitionChecker(object):
 
 def wrist_problem(human_arm, robot, arm, s, turn_deg):
     """人の手をロボットの手に固定したときの手首の角度 (``robot_hand_wrist``)
-    と、``HUMAN_WRIST_CHECK`` で目安を超えていればその説明 (無ければ None)
+    と、目安を超えていればその説明 (無ければ None)
     の組。``s`` は腕を下ろす動きの割合、``turn_deg`` は今の握りの向き。"""
     angles = human_arm.robot_hand_wrist(robot, arm)
-    if HUMAN_WRIST_CHECK == 'hand_fixed':
-        return angles, wrist_violation(
-            angles, wrist_limits(human_arm.press_wrist, s))
-    if HUMAN_WRIST_CHECK == 'turn_cap':
-        change = math.degrees(_wrap(math.radians(
-            turn_deg - human_arm.press_turn)))
-        if abs(change) > HUMAN_TURN_CAP_DEG:
-            return angles, '握りの向きの変化 {:.0f} 度'.format(abs(change))
-    return angles, None
+    return angles, wrist_violation(
+        angles, wrist_limits(human_arm.press_wrist, s))
 
 
 # 移動先の握りの向きを人の手首の目安に収めて解き直すとき、目安の端からさらに
@@ -1917,9 +1870,6 @@ def wrist_ok_turn(human_arm, arm, palm_pos, palm_rot, turn_deg, s=1.0):
     def ok(turns):
         """握りの向き ``turns`` (配列) ごとに、手首が目安に収まるか。"""
         turns = np.asarray(turns, dtype=np.float64)
-        if HUMAN_WRIST_CHECK == 'turn_cap':
-            change = (turns - human_arm.press_turn + 180.0) % 360.0 - 180.0
-            return np.abs(change) <= HUMAN_TURN_CAP_DEG
         return _wrist_within(wrist_angles_for_turns(human_arm, arm, palm,
                                                     turns), limits)
 
@@ -1940,8 +1890,6 @@ def fix_goal_wrist(robot, robot_arm, human_arm, arm, palm_pos, palm_rot,
     解き直す (``aim_head`` なら首だけで ``gaze_point`` へ向け直す)。
     ``(握りの向き, 問題の説明 or None)`` を返す (直せなければ姿勢は元の
     まま)。"""
-    if HUMAN_WRIST_CHECK == 'off':
-        return turn_deg, None
     _, problem = wrist_problem(human_arm, robot, arm, 1.0, turn_deg)
     if problem is None:
         return turn_deg, None
@@ -2014,13 +1962,11 @@ def _transition_pairs(robot, robot_arm, hand):
 
 
 def _forearm_obstacle_slots(obstacles, lowered_forearms):
-    """``HUMAN_FOREARM_OBSTACLE`` なら、障害物 ``obstacles`` の後ろに人の
+    """障害物 ``obstacles`` の後ろに人の
     前腕・手の甲 (目標ごとに 2 本、``forearm_obstacles``) を足し、足した添字の
     リストを返す (細らせない。距離は ``_batch_ik`` でペアの判定距離
     ``FOREARM_PAIR_MARGIN`` にする)。無い
     目標の分はダミーで埋める (個数は常に ``2 * LOWERED_TARGET_COUNT``)。"""
-    if not HUMAN_FOREARM_OBSTACLE:
-        return []
     start = len(obstacles)
     for k in range(LOWERED_TARGET_COUNT):
         if k < len(lowered_forearms):
@@ -2134,18 +2080,12 @@ def _batch_ik(robot, robot_arm, hand, targets, seed_av, collision_joints,
 def warmup_batch_ik(robot, robot_arm, hand, seed_av, collision_pairs,
                     base_limits):
     """移動先のバッチ IK (``_batch_ik``) を、実際の呼び出しと同じ形で 1 回
-    解いて、JAX のトレース・コンパイルを前倒しで済ませる。``GOAL_FREE_TURN``
-    が False なら何もしない。``seed_av`` は解ける目標を作るための姿勢。
+    解いて、JAX のトレース・コンパイルを前倒しで済ませる。``seed_av`` は
+    解ける目標を作るための姿勢。
     初期値の数が違うと別にコンパイルされるので、まとめて解くとき
     (``GOAL_BUNDLE_ATTEMPTS_PER_POSE``・``APPROACH_SINGLE_BATCH_ATTEMPTS``) の
     数でも解く。"""
-    if not GOAL_FREE_TURN:
-        return
-    attempts_per_pose = GOAL_ATTEMPTS_PER_POSE
-    counts = [GOAL_BUNDLE_ATTEMPTS_PER_POSE if GOAL_BUNDLE_FACINGS
-              else attempts_per_pose,
-              APPROACH_SINGLE_BATCH_ATTEMPTS if APPROACH_SINGLE_BATCH
-              else attempts_per_pose]
+    counts = [GOAL_BUNDLE_ATTEMPTS_PER_POSE, APPROACH_SINGLE_BATCH_ATTEMPTS]
     for attempts in sorted(set(counts)):
         _place(robot, seed_av, (0.0, 0.0, 0.0))
         end = getattr(robot, '{}arm_end_coords'.format(robot_arm))
@@ -2237,14 +2177,13 @@ def solve_goal_candidates(robot, robot_arm, hand, goal_palms, seed_av,
     リストなら組ごと)。
 
     ``max_waist_z`` (押し込み終了時の腰の高さ [m]) を与えれば、腰がそれより
-    ``GOAL_LEG_RISE_TOLERANCE`` を超えて高い候補は外す (``GOAL_LEG_RISE`` が
-    'fallback' なら全部外れるときだけ外さない)。
+    ``GOAL_LEG_RISE_TOLERANCE`` を超えて高い候補は外す。
 
     人の立ち位置まわりに回して人の正面方向が +x の座標系で解き、台車の位置
     姿勢は元の座標系に戻す。左右は差し出した手の側 (``y_window``
     ``(下限, 上限)`` [m] で手の側の横の距離を絞る)、向きは人の正面方向
-    ±``yaw_margin_deg`` (既定 ``GOAL_YAW_MARGIN_DEG``) 度に絞る。上半身が基準
-    (``UPPER_BODY_REFERENCE``) から ``UPPER_BODY_LIMIT_DEG`` を超える候補は
+    ±``yaw_margin_deg`` (既定 ``GOAL_YAW_MARGIN_DEG``) 度に絞る。上半身が台車の
+    前方向から ``UPPER_BODY_LIMIT_DEG`` を超える候補は
     捨て、残りはずれの二乗のコスト (``UPPER_BODY_WEIGHT``) を足す。
 
     Returns
@@ -2320,7 +2259,7 @@ def solve_goal_candidates(robot, robot_arm, hand, goal_palms, seed_av,
             # 指先の上下は台車の yaw に依らないので、解いた座標系のまま。
             _place(robot, av, base)
             # 人の正面が +x の座標系なので、人の正面からのずれは yaw そのもの。
-            upper_dev = upper_body_deviation(robot, 0.0)
+            upper_dev = upper_body_deviation(robot)
             if abs(upper_dev) > upper_limit:
                 continue
             if (HUMAN_REACH_AFTER_TURN_MAX is not None
@@ -2360,8 +2299,7 @@ def solve_goal_candidates(robot, robot_arm, hand, goal_palms, seed_av,
         if max_waist_z is not None:
             keep = [i for i in indices
                     if waist_zs[i] <= max_waist_z + GOAL_LEG_RISE_TOLERANCE]
-            if keep or GOAL_LEG_RISE == 'strict':
-                indices = keep
+            indices = keep
         down = [i for i in indices if finger_zs[i] <= GOAL_FINGER_DOWN_MAX_Z]
         kept += down or indices
     candidates = [candidates[i] for i in sorted(kept)]
@@ -2415,7 +2353,7 @@ def plan_path(robot, robot_arm, start_turn, goal_turn, human_arm,
             free_turn=free_turn)
     index = [joint.name for joint in robot.joint_list].index('waist_y_joint')
     _place(robot, start_av, base_path.at(0.0))
-    start_ok = abs(upper_body_deviation(robot, _UPPER.human_yaw)) <= \
+    start_ok = abs(upper_body_deviation(robot)) <= \
         math.radians(UPPER_BODY_LIMIT_DEG + UPPER_BODY_START_SLACK_DEG)
     _UPPER.path = (float(start_av[index]), float(goal_av[index]), start_ok)
     try:
@@ -2740,8 +2678,7 @@ def _refine_transition(robot, robot_arm, hand, post, turn_deg,
             *common, attempts_per_pose=attempts_per_pose, facings=rest,
             time_limit=REFINE_TIME_LIMIT, alt_arms=False,
             max_palm_z=(secured_z + LOWERED_HEIGHT_TOLERANCE
-                        if PRUNE_HIGH_LOWERINGS and secured_z is not None
-                        else None),
+                        if secured_z is not None else None),
             # 確保済みの解があれば、残りの向きが解けなくても解き直さない。
             unbundled_retry=not (secured and secured.get('verified'))))
     if secured:
@@ -2834,9 +2771,8 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
     良い経路を返す (``timed_out`` が True)。
 
     ``cache`` (``_person_cache``) を与えると、移動先のバッチ IK を
-    ``bundle_facings`` (既定 ``PALM_FACING_ORDER``) の掌の向きでまとめて解き
-    (``GOAL_BUNDLE_FACINGS``)、下ろし方ごとの結果を再利用する
-    (``GOAL_REUSE_OUTCOMES``)。``bundle_first`` が False なら、最初に解く
+    ``bundle_facings`` (既定 ``PALM_FACING_ORDER``) の掌の向きでまとめて解き、
+    下ろし方ごとの結果を再利用する。``bundle_first`` が False なら、最初に解く
     下ろし方はまとめずに解く (最初の下ろし方で横並びまで進むことが多い、
     寄せを解かない計画用)。``max_palm_z`` [m] を与えると、下ろしきった掌が
     それより高い下ろし方は試さない。
@@ -2847,7 +2783,7 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
 
     ``unbundled`` (``cache`` があるときだけ) なら、向きの違う下ろし方と
     まとめて解いた下ろし方 (``cache`` の ``'mixed'`` の印) だけを、まとめずに
-    解き直す (``GOAL_UNBUNDLED_RETRY``)。移動先の候補・下ろし方ごとの結果は
+    解き直す。移動先の候補・下ろし方ごとの結果は
     まとめた解とは別の鍵で ``cache`` に置く。
 
     Returns
@@ -2881,7 +2817,7 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
     start_av = np.asarray(post['joint_angle_vector'], dtype=np.float64)
     result['placement_before'] = spik.base_placement_metrics(
         translated_joints, post['base_position'], post['base_yaw'])
-    # 腰は押し込み終了時より上げない (GOAL_LEG_RISE)。
+    # 腰は押し込み終了時より上げない (GOAL_LEG_RISE_TOLERANCE)。
     _place(robot, start_av, start_base)
     start_waist_z = waist_height(robot)
 
@@ -2902,9 +2838,6 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
     n_paths = [0]
     n_paths_full = [None]
     path_fractions = []
-    free_turn = GOAL_FREE_TURN
-    # 握りの向きを自由にするなら、目標の向きは 0 度の 1 組だけでよい。
-    turn_groups = ((0.0,),) if free_turn else GOAL_TURN_DEG_GROUPS
 
     def out_of_time():
         _check_stop()
@@ -2920,7 +2853,7 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
     # 移動先のバッチ IK をまとめて解く相手 (lowering_key -> 下ろし方のリスト、
     # 下の per_angle のループで作る)。
     bundles = {}
-    # いま試している下ろし方の一番良い経路 (GOAL_REUSE_OUTCOMES 用)。
+    # いま試している下ろし方の一番良い経路 (結果の再利用用)。
     current = [None]
     # この呼び出しで移動先のバッチ IK を解いた回数。
     n_solved = [0]
@@ -2941,7 +2874,7 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
             start_av, translated_joints, collision_joints, collision_pairs,
             base_limits, turn_degs=turn_degs,
             attempts_per_pose=attempts or attempts_per_pose,
-            free_turn=free_turn,
+            free_turn=True,
             lowered_arms=[(human_arm.shoulder,
                            human_arm.lowering_pose(lw, 1.0)[0])
                           for lw in lowerings],
@@ -2959,10 +2892,8 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
 
     def arm_ok(lowering):
         """下ろし方 ``lowering`` の途中で人の肩・肘・前腕が目安に収まるか
-        (``HUMAN_ARM_CHECK``)。収まらなければ理由を ``reasons`` に足す。"""
-        if HUMAN_ARM_CHECK == 'off':
-            return True
-        key = ('arm',) + lowering_key(lowering)[1:]
+        収まらなければ理由を ``reasons`` に足す。"""
+        key =('arm',) + lowering_key(lowering)[1:]
         store = cache if cache is not None else arm_problems
         if key not in store:
             store[key] = human_arm.lowering_problem(lowering)
@@ -2973,11 +2904,9 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
 
     def wrist_feasible(lowering):
         """下ろした掌 ``lowering`` で、人の手首が目安に収まる握りの向きが
-        あるか (``GOAL_PRECHECK_WRIST``)。無ければどの移動先も
-        ``fix_goal_wrist`` で捨てられる (ロボットの姿勢に依らない)。"""
-        if not GOAL_PRECHECK_WRIST or HUMAN_WRIST_CHECK == 'off':
-            return True
-        key = ('wrist',) + lowering_key(lowering)[1:]
+        あるか。無ければどの移動先も ``fix_goal_wrist`` で捨てられる
+        (ロボットの姿勢に依らない) ので、バッチ IK の前に打ち切る。"""
+        key =('wrist',) + lowering_key(lowering)[1:]
         if cache is not None and key in cache:
             return cache[key]
         goal_arm = human_arm.pose(
@@ -2993,8 +2922,7 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
         相手 (``bundles``) と 1 回のバッチ IK で解き、``cache`` に置く。"""
         key = (goal_tag,) + lowering_key(lowering)
         if key not in cache:
-            bundle = (GOAL_BUNDLE_FACINGS and not unbundled
-                      and (bundle_first or n_solved[0] > 0))
+            bundle = not unbundled and (bundle_first or n_solved[0] > 0)
             n_solved[0] += 1
             members = [lowering] + ([
                 lw for lw in bundles.get(lowering_key(lowering)[1:], ())
@@ -3009,8 +2937,7 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
             # warmup のコンパイルを増やさない)。
             candidates, _ = solve_lowerings(
                 [members[k] for k in slots], (0.0,), per_target=slots,
-                attempts=(GOAL_BUNDLE_ATTEMPTS_PER_POSE
-                          if GOAL_BUNDLE_FACINGS else None))
+                attempts=GOAL_BUNDLE_ATTEMPTS_PER_POSE)
             for k, member in enumerate(members):
                 own = sorted([c[:4] + (0,) for c in candidates
                               if slots[c[4]] == k], key=lambda c: c[0])
@@ -3040,15 +2967,14 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
     def try_lowerings(lowerings):
         """腕の下ろし方 ``lowerings`` (3 つ) を移動先にして経路を作る。
         横並びまで (100%) 進めたか、時間の上限を過ぎたら True。
-        ``GOAL_REUSE_OUTCOMES`` なら、同じ人で試し終えた下ろし方は結果を
-        再利用する。"""
+        同じ人で試し終えた下ろし方は結果を再利用する。"""
         single = all(lw is lowerings[0] for lw in lowerings)
         if unbundled and not (single and cache.get(
                 ('mixed',) + lowering_key(lowerings[0]))):
             # まとめずに解いても同じ (まとめていない) 下ろし方は解き直さない。
             return False
         key = ((outcome_tag,) + lowering_key(lowerings[0])
-               if cache is not None and GOAL_REUSE_OUTCOMES and single
+               if cache is not None and single
                else None)
         if key is not None and key in cache:
             path, why = cache[key]
@@ -3075,29 +3001,22 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
         if single and not wrist_feasible(lowerings[0]):
             reasons.append('移動先で人の手首が収まる握りの向きが無い')
             return False
-        for turn_degs in turn_groups:
-            if out_of_time():
-                return True
-            if cache is not None and single and free_turn:
-                candidates, x_margin = cached_candidates(lowerings[0])
-            else:
-                candidates, x_margin = solve_lowerings(lowerings, turn_degs)
-            if not candidates:
-                reasons.append('移動先の IK が解けない (腕 {} 度、握りの向き '
-                               '{})'.format(
-                                   '/'.join('{:.0f}'.format(lw['arm_deg'])
-                                            for lw in lowerings),
-                                   '/'.join('{:.0f}'.format(t)
-                                            for t in turn_degs)))
-                continue
-            if all(lw is lowerings[0] for lw in lowerings):
-                # 3 つとも同じ下ろし方なら、1 つの目標としてコストの安い順。
-                candidates = sorted(
-                    [c[:4] + (0,) for c in candidates], key=lambda c: c[0])
-            # 次の組 (握りの向き ±90 度) は、この組で移動先の IK が 1 つも解けなかった
-            # ときだけ試す。
-            return try_candidates(candidates, lowerings, x_margin)
-        return False
+        if out_of_time():
+            return True
+        # 握りの向きは IK で自由にするので、目標の向きは 0 度だけ。
+        if cache is not None and single:
+            candidates, x_margin = cached_candidates(lowerings[0])
+        else:
+            candidates, x_margin = solve_lowerings(lowerings, (0.0,))
+        if not candidates:
+            reasons.append('移動先の IK が解けない (腕 {} 度)'.format(
+                '/'.join('{:.0f}'.format(lw['arm_deg']) for lw in lowerings)))
+            return False
+        if all(lw is lowerings[0] for lw in lowerings):
+            # 3 つとも同じ下ろし方なら、1 つの目標としてコストの安い順。
+            candidates = sorted(
+                [c[:4] + (0,) for c in candidates], key=lambda c: c[0])
+        return try_candidates(candidates, lowerings, x_margin)
 
     def try_candidates(candidates, lowerings, x_margin):
         """移動先の候補 ``candidates`` を順に試す。横並びまで進めたか、時間・
@@ -3135,7 +3054,7 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
                                        goal_turn, robot_arm)
             _place(robot, goal_av, goal_base)
             if not _press_ik(robot, robot_arm, goal_target, gaze_forward,
-                             free_turn=free_turn):
+                             free_turn=True):
                 reasons.append('移動先で押し込み IK が解けない')
                 continue
             # 指先が上を向いた解は、握りの向きを指先が一番下を向く角度に固定して
@@ -3151,9 +3070,8 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
                                   gaze_forward)
                         or finger_z(robot, robot_arm) >= before_z):
                     robot.angle_vector(before)
-            if free_turn:
-                goal_turn = grip_turn_deg(robot, robot_arm,
-                                          palm_from_frame(*goal_palm))
+            goal_turn = grip_turn_deg(robot, robot_arm,
+                                      palm_from_frame(*goal_palm))
             # 人の手首が目安を超えるなら、収まる握りの向きで解き直す。
             goal_turn, problem = fix_goal_wrist(
                 robot, robot_arm, human_arm, goal_arm, *goal_palm,
@@ -3178,7 +3096,7 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
                 robot, robot_arm, turn_deg, goal_turn, human_arm,
                 lowering, start_av, base_path,
                 robot.angle_vector().copy(), checker,
-                free_turn=free_turn)
+                free_turn=True)
             path_fractions.append(round(float(fraction), 3))
             if why is not None:
                 reasons.append('経路の{}'.format(why))
@@ -3250,42 +3168,38 @@ def _plan_stage1(robot, robot_arm, hand, post, turn_deg,
                            .format('/'.join('{:.0f}'.format(d)
                                             for d in arm_degs)))
         ordered.sort(key=lambda item: item[0])
-        if LOWERED_ARM_BATCH == 'per_angle':
-            # 上腕の角度ごとに、3 つとも同じ下ろし方の目標で解く (低い角度
-            # から、同じ角度の中では上の順)。
-            batches = []
-            seen = set()
-            for j in range(len(arm_degs)):
-                for _, lowerings in ordered:
-                    if id(lowerings[j]) not in seen:
-                        seen.add(id(lowerings[j]))
-                        if (max_palm_z is not None
-                                and lowerings[j]['palm'][0][2] > max_palm_z):
-                            # 選ばれない高さ (PRUNE_HIGH_LOWERINGS)
-                            continue
-                        batches.append([lowerings[j]] * len(lowerings))
-            if (cache is not None and GOAL_BUNDLE_FACINGS and free_turn
-                    and not unbundled):
-                # 同じ上腕の角度・脇の開きの下ろし方を、掌の向きの順
-                # (bundle_facings) で次のものからまとめる相手にする。
-                order = tuple(bundle_facings or facings or ())
-                for abduction_deg in abductions:
-                    bundle_key = ('bundles', tuple(arm_degs), abduction_deg,
-                                  order)
-                    if bundle_key not in cache:
-                        variants = facing_variants(arm_degs, abduction_deg,
-                                                   order=order or None)
-                        table = {}
-                        for j, deg in enumerate(arm_degs):
-                            same = [lws[j] for _, lws in variants
-                                    if lws[j]['arm_deg'] == deg]
-                            for i, lw in enumerate(same):
-                                table[lowering_key(lw)[1:]] = \
-                                    same[i + 1:] + same[:i]
-                        cache[bundle_key] = table
-                    bundles.update(cache[bundle_key])
-        else:
-            batches = [lowerings for _, lowerings in ordered]
+        # 上腕の角度ごとに、3 つとも同じ下ろし方の目標で解く (低い角度
+        # から、同じ角度の中では上の順)。
+        batches = []
+        seen = set()
+        for j in range(len(arm_degs)):
+            for _, lowerings in ordered:
+                if id(lowerings[j]) not in seen:
+                    seen.add(id(lowerings[j]))
+                    if (max_palm_z is not None
+                            and lowerings[j]['palm'][0][2] > max_palm_z):
+                        # 選ばれない高さ
+                        continue
+                    batches.append([lowerings[j]] * len(lowerings))
+        if cache is not None and not unbundled:
+            # 同じ上腕の角度・脇の開きの下ろし方を、掌の向きの順
+            # (bundle_facings) で次のものからまとめる相手にする。
+            order = tuple(bundle_facings or facings or ())
+            for abduction_deg in abductions:
+                bundle_key = ('bundles', tuple(arm_degs), abduction_deg,
+                              order)
+                if bundle_key not in cache:
+                    variants = facing_variants(arm_degs, abduction_deg,
+                                               order=order or None)
+                    table = {}
+                    for j, deg in enumerate(arm_degs):
+                        same = [lws[j] for _, lws in variants
+                                if lws[j]['arm_deg'] == deg]
+                        for i, lw in enumerate(same):
+                            table[lowering_key(lw)[1:]] = \
+                                same[i + 1:] + same[:i]
+                    cache[bundle_key] = table
+                bundles.update(cache[bundle_key])
         # 下ろしきった掌の人の項の小さい順 (同じなら上の順)。
         batches.sort(key=lambda b: lowering_comfort(human_arm, b[0]))
         if hint_key is not None:
@@ -3502,7 +3416,7 @@ def _plan_approach(robot, robot_arm, hand, post, turn_deg, last,
         return solve_goal_candidates(
             robot, robot_arm, hand, [(static.palm_pos, static.palm_rot)] * 3,
             start_av, translated_joints, collision_joints, collision_pairs,
-            base_limits, turn_degs=(0.0,), free_turn=GOAL_FREE_TURN,
+            base_limits, turn_degs=(0.0,), free_turn=True,
             lowered_arms=[(real.shoulder, static.elbow)] * 3,
             max_waist_z=start_waist_z, branch_range_deg=100.0,
             y_window=y_window,
@@ -3512,7 +3426,7 @@ def _plan_approach(robot, robot_arm, hand, post, turn_deg, last,
                                static.palm_pos, static.palm_rot)] * 3)[0]
 
     union = None
-    if APPROACH_SINGLE_BATCH and usable:
+    if usable:
         union = solve_window((min(lo for lo, _ in usable),
                               max(hi for _, hi in usable)),
                              APPROACH_SINGLE_BATCH_ATTEMPTS)
@@ -3548,15 +3462,14 @@ def _plan_approach(robot, robot_arm, hand, post, turn_deg, last,
             target = press_target(palm, goal_turn, robot_arm)
             _place(robot, goal_av, goal_base)
             if not _press_ik(robot, robot_arm, target, None,
-                             free_turn=GOAL_FREE_TURN):
+                             free_turn=True):
                 reasons.append('移動先で押し込み IK が解けない')
                 continue
-            if abs(upper_body_deviation(robot, _UPPER.human_yaw or 0.0)) \
+            if abs(upper_body_deviation(robot)) \
                     > math.radians(UPPER_BODY_LIMIT_DEG) + 1e-3:
                 reasons.append('移動先で上半身が範囲外')
                 continue
-            if GOAL_FREE_TURN:
-                goal_turn = grip_turn_deg(robot, robot_arm, palm)
+            goal_turn = grip_turn_deg(robot, robot_arm, palm)
             goal_turn, problem = fix_goal_wrist(
                 robot, robot_arm, static, arm_pose, static.palm_pos,
                 static.palm_rot, None, goal_turn)
@@ -3570,7 +3483,7 @@ def _plan_approach(robot, robot_arm, hand, post, turn_deg, last,
             waypoints, fraction, why = plan_path(
                 robot, robot_arm, last['turn_deg'], goal_turn, static,
                 None, start_av, base_path, goal_av, checker,
-                free_turn=GOAL_FREE_TURN)
+                free_turn=True)
             if why:
                 reasons.append('経路の' + why)
             if fraction >= 1.0:
@@ -3591,7 +3504,7 @@ def _plan_approach(robot, robot_arm, hand, post, turn_deg, last,
         waypoints, fraction, why = plan_path(
             robot, robot_arm, last['turn_deg'], last['turn_deg'],
             static, None, start_av, BasePath(start, goal), start_av, checker,
-            free_turn=GOAL_FREE_TURN)
+            free_turn=True)
         if waypoints:
             direct = human_lateral(translated_joints,
                                    waypoints[-1]['base_position'], hand)
@@ -3617,10 +3530,6 @@ def _approach_ok(result):
                 and approach['lateral_after'] <= APPROACH_FALLBACK_LATERAL)
 
 
-# 寄せられたら、押し込み姿勢から寄せの終点へ 1 本の経路で解き直し、横並びまで
-# 進めればそちらを使うか (``_direct_to_approach_end``)。
-MERGE_APPROACH = True
-
 # 寄せで人の腕の姿勢も変える (``_approach_alt_arms``)。段階 1 の腕のままの
 # 寄せで台車が人の横 APPROACH_STOP_LATERAL [m] まで寄れなかったとき、人の上腕を
 # 前へ APPROACH_ALT_ARM_DEGS 度・外へ APPROACH_ALT_ABDUCTIONS 度、肘を
@@ -3634,10 +3543,9 @@ APPROACH_ALT_ELBOWS = (30.0, 60.0)
 # 経路 (plan_path) まで試す移動先の数の上限。
 APPROACH_ALT_MAX_PATHS = 6
 # 移動先のバッチ IK の初期値・腕の枝の基準は段階 1 (と寄せ) の終点。腕の枝の
-# 範囲 [度] (GOAL_BRANCH_JOINT_RANGE_DEG と同じ意味)。腰を押し込み終了時より
-# 上げないか (GOAL_LEG_RISE と同じ)。
+# 範囲 [度] (GOAL_BRANCH_JOINT_RANGE_DEG と同じ意味)。腰は押し込み終了時より
+# 上げない (段階 1 の移動先と同じ)。
 APPROACH_ALT_BRANCH_RANGE_DEG = GOAL_BRANCH_JOINT_RANGE_DEG
-APPROACH_ALT_WAIST_LIMIT = True
 
 
 def _direct_to_approach_end(robot, robot_arm, hand, post, turn_deg, result,
@@ -3667,7 +3575,7 @@ def _direct_to_approach_end(robot, robot_arm, hand, post, turn_deg, result,
         robot, robot_arm, turn_deg, end['turn_deg'], human_arm,
         lowering, np.asarray(post['joint_angle_vector'], dtype=np.float64),
         base_path, np.asarray(end['joint_angle_vector'], dtype=np.float64),
-        checker, free_turn=GOAL_FREE_TURN)
+        checker, free_turn=True)
     return (waypoints, None) if fraction >= 1.0 else (None, why)
 
 
@@ -3713,16 +3621,14 @@ def _approach_alt_arms(robot, robot_arm, hand, post, turn_deg,
                     if (lw is None or lw['palm'][0][2]
                             > press_palm_z - LOWERED_MIN_DROP):
                         continue
-                    if (HUMAN_ARM_CHECK != 'off'
-                            and human_arm.lowering_problem(lw) is not None):
+                    if human_arm.lowering_problem(lw) is not None:
                         continue
-                    if GOAL_PRECHECK_WRIST and HUMAN_WRIST_CHECK != 'off':
-                        goal_arm = human_arm.pose(
-                            *lw['palm'],
-                            elbow=human_arm.lowering_pose(lw, 1.0)[0])
-                        if wrist_ok_turn(human_arm, goal_arm, *lw['palm'],
-                                         0.0) is None:
-                            continue
+                    goal_arm = human_arm.pose(
+                        *lw['palm'],
+                        elbow=human_arm.lowering_pose(lw, 1.0)[0])
+                    if wrist_ok_turn(human_arm, goal_arm, *lw['palm'],
+                                     0.0) is None:
+                        continue
                     lowerings.append(lw)
     info['n_lowerings'] = len(lowerings)
     if not lowerings:
@@ -3743,11 +3649,11 @@ def _approach_alt_arms(robot, robot_arm, hand, post, turn_deg,
             base_limits, turn_degs=(0.0,),
             attempts_per_pose=GOAL_BUNDLE_ATTEMPTS_PER_POSE,
             branch_range_deg=APPROACH_ALT_BRANCH_RANGE_DEG,
-            free_turn=GOAL_FREE_TURN,
+            free_turn=True,
             lowered_arms=[(human_arm.shoulder,
                            human_arm.lowering_pose(members[k], 1.0)[0])
                           for k in slots],
-            max_waist_z=start_waist_z if APPROACH_ALT_WAIST_LIMIT else None,
+            max_waist_z=start_waist_z,
             y_window=(lo, hi),
             yaw_margin_deg=yaw_margin_deg,
             lowered_forearms=[human_arm.lowering_pose(members[k], 1.0)
@@ -3782,12 +3688,11 @@ def _approach_alt_arms(robot, robot_arm, hand, post, turn_deg,
         if not _press_ik(robot, robot_arm,
                          press_target(palm_from_frame(*goal_palm), goal_turn,
                                       robot_arm),
-                         gaze_forward, free_turn=GOAL_FREE_TURN):
+                         gaze_forward, free_turn=True):
             reasons.append('移動先で押し込み IK が解けない')
             continue
-        if GOAL_FREE_TURN:
-            goal_turn = grip_turn_deg(robot, robot_arm,
-                                      palm_from_frame(*goal_palm))
+        goal_turn = grip_turn_deg(robot, robot_arm,
+                                  palm_from_frame(*goal_palm))
         goal_turn, problem = fix_goal_wrist(
             robot, robot_arm, human_arm, goal_arm, *goal_palm, gaze_forward,
             goal_turn, aim_head=False)
@@ -3801,7 +3706,7 @@ def _approach_alt_arms(robot, robot_arm, hand, post, turn_deg,
         waypoints, fraction, why = plan_path(
             robot, robot_arm, turn_deg, goal_turn, human_arm, lowering,
             start_av, base_path, robot.angle_vector().copy(), checker,
-            free_turn=GOAL_FREE_TURN)
+            free_turn=True)
         if fraction >= 1.0:
             info.update(arm_deg=lowering['arm_deg'],
                         abduction_deg=lowering['abduction_deg'],
@@ -3830,7 +3735,7 @@ def _add_approach(robot, robot_arm, hand, post, turn_deg, result,
     waypoints = approach.pop('waypoints')
     approach['n_waypoints'] = len(waypoints)
     result['approach'] = approach
-    if waypoints and MERGE_APPROACH:
+    if waypoints:
         merged, why = _direct_to_approach_end(
             robot, robot_arm, hand, post, turn_deg, result, waypoints[-1],
             translated_joints, verification_pairs)
@@ -3933,7 +3838,7 @@ def _plan_transition(robot, robot_arm, hand, post, turn_deg,
     を選ぶ。腕を下ろしきった掌が一番低い計画より ``LOWERED_HEIGHT_TOLERANCE``
     を超えて高い計画は選ばない。台車の向きの範囲 ``GOAL_YAW_MARGIN_DEG`` で
     ``APPROACH_FALLBACK_LATERAL`` 以内に寄れなければ、``GOAL_YAW_FALLBACK_DEG``
-    まで広げて解き直す。上半身は ``UPPER_BODY_REFERENCE`` から
+    まで広げて解き直す。上半身は台車の前方向から
     ``UPPER_BODY_LIMIT_DEG`` に収める。
 
     ``translated_joints``・``collision_joints``・``base_limits`` と戻り値は
@@ -3950,8 +3855,8 @@ def _plan_transition(robot, robot_arm, hand, post, turn_deg,
     ``abduction_deg``) を与えると、その掌の向きから、その向きでは
     その下ろし方から試す (``_plan_stage1``)。
 
-    横並びまで進んだ解が 1 つも無ければ、``unbundled_retry`` かつ
-    ``GOAL_UNBUNDLED_RETRY`` なら、向きの違う下ろし方とまとめて解いた下ろし方
+    横並びまで進んだ解が 1 つも無ければ、``unbundled_retry`` なら、向きの違う
+    下ろし方とまとめて解いた下ろし方
     をまとめずに解き直す (``GOAL_UNBUNDLED_RETRY_TIME_LIMIT`` と締め切りの早い
     方まで。結果の ``unbundled_retry`` に時間と解けたか)。
     """
@@ -4005,12 +3910,12 @@ def _plan_transition(robot, robot_arm, hand, post, turn_deg,
             stop_lateral, approach_kwargs, max_palm_z, hint, hint_facing,
             cache, results, limit, out_of_time, human_yaw, unbundled=False)
         retry = None
-        if (unbundled_retry and GOAL_UNBUNDLED_RETRY
+        if (unbundled_retry
                 and not any(full(r) for r in results)
                 and not out_of_time()):
             # 横並びまで進めた解が無ければ、向きの違う下ろし方とまとめて解いた
             # 下ろし方をまとめずに解き直す (手の甲の障害物の共有で解けない
-            # ことがあるため。GOAL_BUNDLE_FACINGS の説明)。
+            # ことがあるため)。
             t_retry = time.time()
             retry_deadline = t_retry + GOAL_UNBUNDLED_RETRY_TIME_LIMIT
             limit[0] = (retry_deadline if deadline is None
@@ -4088,7 +3993,7 @@ def _search_facings(robot, robot_arm, hand, post, turn_deg,
             palm_limit = max_palm_z
             heights = [z for z in map(_lowered_palm_z, results)
                        if z is not None]
-            if PRUNE_HIGH_LOWERINGS and heights:
+            if heights:
                 # これより高い下ろし方は _low_arm_results で外れる。
                 cap = min(heights) + LOWERED_HEIGHT_TOLERANCE
                 palm_limit = (cap if palm_limit is None
@@ -4152,29 +4057,6 @@ def comfort_facing_order(post, turn_deg, robot_arm, hand, translated_joints,
                     values.append(lowering_comfort(human_arm, lw))
         score[name] = min(values) if values else float('inf')
     return tuple(sorted(facings, key=lambda name: score[name]))
-
-
-def add_human_arm_arguments(parser):
-    """前腕・手の甲とのペアの判定距離と、関節角が飛んだ区間の分け方を
-    切り替える引数を ``parser`` に足す (``apply_human_arm_arguments`` で
-    反映する)。"""
-    parser.add_argument(
-        '--transition-forearm-pair-margin', type=float,
-        default=FOREARM_PAIR_MARGIN,
-        help='移動先のバッチ IK で前腕・手の甲とのペアの判定距離 [m] '
-             '(既定 {})。'.format(FOREARM_PAIR_MARGIN))
-    parser.add_argument(
-        '--transition-jump-subdivisions', type=int, nargs='*',
-        default=list(PATH_JUMP_SUBDIVISIONS),
-        help='経路で関節角が飛んだ区間を分けて解き直す数 (順に試す、何も'
-             '書かなければ分けない。既定 {})。'.format(
-                 ' '.join(str(v) for v in PATH_JUMP_SUBDIVISIONS)))
-
-
-def apply_human_arm_arguments(args):
-    global FOREARM_PAIR_MARGIN, PATH_JUMP_SUBDIVISIONS
-    PATH_JUMP_SUBDIVISIONS = tuple(args.transition_jump_subdivisions)
-    FOREARM_PAIR_MARGIN = args.transition_forearm_pair_margin
 
 
 def human_arm_text(arm):

@@ -55,12 +55,22 @@ for _path in (os.path.join(_HERE, '..', '..', 'src'), os.path.join(_HERE, 'src')
         break
 
 from aero_demo import remote_perception as rp  # noqa: E402
-from aero_demo.people_pose_estimator import PeoplePoseEstimator  # noqa: E402
+from aero_demo.people_pose_estimator import (  # noqa: E402
+    FAR_MASK_DEPTH, PeoplePoseEstimator)
 from aero_demo.people_pose_types import CameraIntrinsics  # noqa: E402
 from aero_demo.ros_camera_utils import (  # noqa: E402
     imgmsg_to_ndarray, transform_to_matrix)
 
+CAMERA_INFO_TOPIC = '/camera/color/camera_info'
 ODOM_FRAME = 'odom'
+BASE_FRAME = 'base_link'
+ROBOT_HAND_FRAME = 'r_eef_grasp_link'  # 差し出し手の判定の基準にする手先
+# TF (head_link -> camera_link) が無いときに使う値 [x, y, z, qx, qy, qz, qw]
+# (launch/decompress.launch の head_to_camera_link と同じ)。
+HEAD_FRAME = 'head_link'
+CAMERA_FRAME = 'camera_link'
+HEAD_TO_CAMERA = (0.02918, 0.00703, 0.19434,
+                  -0.004963, -0.024023, 0.012764, 0.999618)
 PAIR_BUFFER = 8        # 持っておくカラー・深度の枚数 (カラー 30 Hz で 0.27 秒)
 PAIR_SLOP = 0.1        # [s] これよりずれた組は作らない (PC の同期と同じ)
 PAIR_TOLERANCE = 0.02  # [s] これ以内のずれは同じとみなし、新しい組を優先する
@@ -118,20 +128,8 @@ class RobotPerceptionNode(object):
                       commit)
         self.tf_buffer = tf2_ros.Buffer(cache_time=rospy.Duration(10.0))
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
-        self._ensure_head_to_camera(args)
-        self.estimator = PeoplePoseEstimator(
-            use_hand=True,
-            min_detection_confidence=args.min_detection_confidence,
-            min_tracking_confidence=args.min_tracking_confidence,
-            min_visibility=args.min_visibility,
-            min_joints=args.min_joints,
-            max_z_diff=args.max_z_diff,
-            min_body_size=args.min_body_size,
-            max_body_size=args.max_body_size,
-            max_limb_length=args.max_limb_length,
-            max_hand_segment_length=args.max_hand_segment_length,
-            max_hand_reach=args.max_hand_reach,
-            depth_patch_size=args.depth_patch_size)
+        self._ensure_head_to_camera()
+        self.estimator = PeoplePoseEstimator(use_hand=True)
         self.estimator.estimate_hands_3d(
             np.zeros((240, 320, 3), dtype=np.uint8),
             np.zeros((240, 320), dtype=np.float32),
@@ -159,7 +157,7 @@ class RobotPerceptionNode(object):
         self.overlay_pub = rospy.Publisher('~overlay/compressed',
                                            CompressedImage, queue_size=1)
         rospy.Subscriber('~control', String, self._on_control, queue_size=1)
-        rospy.Subscriber(args.camera_info_topic, CameraInfo,
+        rospy.Subscriber(CAMERA_INFO_TOPIC, CameraInfo,
                          self._on_info, queue_size=1)
         # 'decompressed' (PC で展開した bag のトピック) は生の Image。
         color_type = (CompressedImage
@@ -195,7 +193,7 @@ class RobotPerceptionNode(object):
                       RELAY_SCAN_RATE, RELAY_ODOM_RATE)
 
     # ------------------------------------------------------------------
-    def _ensure_head_to_camera(self, args, timeout=3.0):
+    def _ensure_head_to_camera(self, timeout=3.0):
         """頭とカメラの間の TF が無ければ、このノードのバッファにだけ入れる.
 
         head_link -> camera_link は PC の launch/decompress.launch が出している
@@ -203,7 +201,7 @@ class RobotPerceptionNode(object):
         立てない (画像が回線を流れる) ので、同じ値をここで補う (TF としては
         流さない)。
         """
-        parent, child = args.head_frame, args.camera_frame
+        parent, child = HEAD_FRAME, CAMERA_FRAME
         try:
             self.tf_buffer.lookup_transform(parent, child, rospy.Time(0),
                                             rospy.Duration(timeout))
@@ -212,7 +210,7 @@ class RobotPerceptionNode(object):
                 tf2_ros.ExtrapolationException):
             pass
         from geometry_msgs.msg import TransformStamped
-        x, y, z, qx, qy, qz, qw = args.head_to_camera
+        x, y, z, qx, qy, qz, qw = HEAD_TO_CAMERA
         t = TransformStamped()
         t.header.frame_id, t.child_frame_id = parent, child
         t.transform.translation.x = x
@@ -318,8 +316,7 @@ class RobotPerceptionNode(object):
         return None
 
     def _robot_position(self, control):
-        m = self._lookup(self.args.base_frame, self.args.robot_hand_frame,
-                         rospy.Time(0))
+        m = self._lookup(BASE_FRAME, ROBOT_HAND_FRAME, rospy.Time(0))
         if m is not None:
             return m[:3, 3]
         fallback = control.get('robot_position')
@@ -364,7 +361,7 @@ class RobotPerceptionNode(object):
         info = self._latest_info
         if info is None:
             rospy.logwarn_throttle(5.0, '[robot-perception] %s をまだ受信して'
-                                   'いません。', self.args.camera_info_topic)
+                                   'いません。', CAMERA_INFO_TOPIC)
             return
         reset = control.get('reset', 0)
         if self._reset_seen is not None and reset != self._reset_seen:
@@ -376,16 +373,15 @@ class RobotPerceptionNode(object):
         intrinsics = CameraIntrinsics.from_matrix(info.K)
         # lookup_camera_to_base (PC 用) は 0.2 秒ずつ 2 回待つので、TF が無いと
         # 1 組に 0.4 秒かかる。ここでは短く待ち、だめなら最新の値を使う。
-        c2b = self._lookup(self.args.base_frame, header.frame_id,
-                           header.stamp)
+        c2b = self._lookup(BASE_FRAME, header.frame_id, header.stamp)
         if c2b is None:
             rospy.logwarn_throttle(
                 5.0, '[robot-perception] TF (%s -> %s) が引けないため、手・見張り'
                 'を回さず骨格はカメラ座標で送ります。', header.frame_id,
-                self.args.base_frame)
-        odom = self._lookup(ODOM_FRAME, self.args.base_frame, header.stamp)
+                BASE_FRAME)
+        odom = self._lookup(ODOM_FRAME, BASE_FRAME, header.stamp)
         far_masked = PeoplePoseEstimator.mask_far_pixels(
-            color, depth_m, self.args.far_mask_depth)
+            color, depth_m, FAR_MASK_DEPTH)
 
         view = control.get('view')
         if view is not None:
@@ -539,35 +535,11 @@ def build_arg_parser():
                    help='CompressedImage (…/compressed) か Image。ロボット内で生の'
                         '画像を購読すると 1 コアの約 4 割を使うので JPEG を既定に。')
     p.add_argument('--depth-topic', default='/camera/depth/image_raw')
-    p.add_argument('--camera-info-topic', default='/camera/color/camera_info')
-    p.add_argument('--base-frame', default='base_link')
-    p.add_argument('--head-frame', default='head_link')
-    p.add_argument('--camera-frame', default='camera_link')
-    p.add_argument('--head-to-camera', type=float, nargs=7,
-                   metavar=('X', 'Y', 'Z', 'QX', 'QY', 'QZ', 'QW'),
-                   default=[0.02918, 0.00703, 0.19434,
-                            -0.004963, -0.024023, 0.012764, 0.999618],
-                   help='TF (head_link -> camera_link) が無いときに使う値 '
-                        '(launch/decompress.launch の head_to_camera_link と同じ)。')
-    p.add_argument('--robot-hand-frame', default='r_eef_grasp_link')
     p.add_argument('--max-rate', type=float, default=10.0,
                    help='処理する組の数の上限 [Hz] (CPU の使いすぎを抑える)。')
     p.add_argument('--multi-person-model',
                    default='~/.mediapipe/models/pose_landmarker_lite.task',
                    help='見張りの PoseLandmarker のモデル (none で見張りなし)。')
-    p.add_argument('--far-mask-depth', type=float, default=2.5)
-    # PeoplePoseEstimator (run_camera_pipeline_test.py と同じ既定値)
-    p.add_argument('--min-detection-confidence', type=float, default=0.5)
-    p.add_argument('--min-tracking-confidence', type=float, default=0.5)
-    p.add_argument('--min-visibility', type=float, default=0.5)
-    p.add_argument('--min-joints', type=int, default=6)
-    p.add_argument('--max-z-diff', type=float, default=1.0)
-    p.add_argument('--min-body-size', type=float, default=0.3)
-    p.add_argument('--max-body-size', type=float, default=2.5)
-    p.add_argument('--max-limb-length', type=float, default=0.7)
-    p.add_argument('--max-hand-segment-length', type=float, default=0.12)
-    p.add_argument('--max-hand-reach', type=float, default=0.22)
-    p.add_argument('--depth-patch-size', type=int, default=3)
     return p
 
 

@@ -572,14 +572,12 @@ def approach_obstacle_pairs(robot_arm, collision_link_list, collision_pairs):
     return pairs
 
 
-def approach_problem_options(robot, robot_arm, collision_link_list, args):
-    """``args`` の ``collision_pairs`` から ``build_problem`` の引数
+def approach_problem_options(robot, robot_arm, collision_link_list):
+    """干渉ペア (``DEFAULT_COLLISION_PAIRS_PATH``) から ``build_problem`` の引数
     (``obstacle_pairs``) を作る。"""
     return dict(obstacle_pairs=approach_obstacle_pairs(
         robot_arm, collision_link_list,
-        spik.load_collision_pairs(
-            getattr(args, 'collision_pairs', DEFAULT_COLLISION_PAIRS_PATH),
-            robot)))
+        spik.load_collision_pairs(DEFAULT_COLLISION_PAIRS_PATH, robot)))
 
 
 def build_problem(robot, robot_arm, link_list, n_waypoints, dt,
@@ -866,21 +864,23 @@ def other_hand_min_clearance(robot, robot_arm, motion):
 
 
 def plan_person_motion(robot, robot_arm, handshake, joint_positions, human_xy,
-                       args, verification_pairs, solver,
-                       initial_base_pose=INITIAL_BASE_POSE, deadline=None):
+                       verification_pairs, solver,
+                       initial_base_pose=INITIAL_BASE_POSE, deadline=None,
+                       force_optimize=False):
     """1 人分の握手動作の軌道を計画し、結果 dict を返す。
 
     差し出さない手の指先が台車に入って通らない場合は、その腕を 1 段ずつ
     曲げて計画し直す。通れば ``handshake`` を破壊的に書き換え、
     ``other_arm_posture_replanned`` に姿勢 [deg] を入れる。
     ``deadline`` (``time.time()`` の値) を過ぎたら残りの候補・姿勢を試さない。
+    ``force_optimize`` なら最適化なしの軌道が通っても jaxls で最適化する (計測用)。
     """
     start_time = time.time()
     tolerance = DEFAULT_MOTION_COLLISION_VERIFY_TOLERANCE
     motion = _plan_person_motion_once(
-        robot, robot_arm, handshake, joint_positions, human_xy, args,
+        robot, robot_arm, handshake, joint_positions, human_xy,
         verification_pairs, solver, initial_base_pose=initial_base_pose,
-        deadline=deadline)
+        deadline=deadline, force_optimize=force_optimize)
     posture = current_other_arm_posture(robot_arm, handshake)
     while (not (motion['verified'] and motion['lead_in_verified'])
            and (deadline is None or time.time() < deadline)
@@ -894,9 +894,9 @@ def plan_person_motion(robot, robot_arm, handshake, joint_positions, human_xy,
         if candidate is None:
             continue
         retry = _plan_person_motion_once(
-            robot, robot_arm, candidate, joint_positions, human_xy, args,
+            robot, robot_arm, candidate, joint_positions, human_xy,
             verification_pairs, solver, initial_base_pose=initial_base_pose,
-            deadline=deadline)
+            deadline=deadline, force_optimize=force_optimize)
         if retry['verified'] and retry['lead_in_verified']:
             handshake.clear()
             handshake.update(candidate)
@@ -909,9 +909,9 @@ def plan_person_motion(robot, robot_arm, handshake, joint_positions, human_xy,
 
 
 def _plan_person_motion_once(robot, robot_arm, handshake, joint_positions,
-                             human_xy, args, verification_pairs, solver,
+                             human_xy, verification_pairs, solver,
                              initial_base_pose=INITIAL_BASE_POSE,
-                             deadline=None):
+                             deadline=None, force_optimize=False):
     """1 人分の軌道を計画する (差し出さない腕の差し替えなし)。
 
     まず角度 0 の接近開始位置で最適化込みで計画し、通らなければ
@@ -923,9 +923,7 @@ def _plan_person_motion_once(robot, robot_arm, handshake, joint_positions,
     start_time = time.time()
     obstacle_cache = build_obstacle_cache(joint_positions)
 
-    approach_distance = getattr(args, 'approach_distance', None)
-    if approach_distance is None:
-        approach_distance = DEFAULT_APPROACH_DISTANCE
+    approach_distance = DEFAULT_APPROACH_DISTANCE
     base_goal = handshake_base_goal(handshake)
     orbit =(orbit_center_xy(handshake),
             np.asarray(human_xy[:2], dtype=np.float64))
@@ -957,8 +955,9 @@ def _plan_person_motion_once(robot, robot_arm, handshake, joint_positions,
     zero_motion = None
     if zero_lead_in[-1]:
         zero_motion = _plan_from_start(
-            robot, robot_arm, handshake, joint_positions, zero[1], args,
-            verification_pairs, solver, obstacle_cache, orbit=orbit)
+            robot, robot_arm, handshake, joint_positions, zero[1],
+            verification_pairs, solver, obstacle_cache, orbit=orbit,
+            force_optimize=force_optimize)
     best = None
     n_tried = 1
     if zero_motion is not None and zero_motion['verified']:
@@ -977,7 +976,7 @@ def _plan_person_motion_once(robot, robot_arm, handshake, joint_positions,
                 first_lead_in_ok = (candidate, lead_in_check)
             motion = _plan_from_start(
                 robot, robot_arm, handshake, joint_positions, candidate[1],
-                args, verification_pairs, solver, obstacle_cache,
+                verification_pairs, solver, obstacle_cache,
                 optimize=False, orbit=orbit)
             if motion['verified']:
                 best = (candidate, lead_in_check, motion)
@@ -988,13 +987,14 @@ def _plan_person_motion_once(robot, robot_arm, handshake, joint_positions,
             candidate, lead_in_check = first_lead_in_ok
             best = (candidate, lead_in_check, _plan_from_start(
                 robot, robot_arm, handshake, joint_positions, candidate[1],
-                args, verification_pairs, solver, obstacle_cache, orbit=orbit))
+                verification_pairs, solver, obstacle_cache, orbit=orbit,
+                force_optimize=force_optimize))
         if best is None:
             # どれも通らなければ角度 0 の結果を返す (最適化なし)。
             if zero_motion is None:
                 zero_motion = _plan_from_start(
                     robot, robot_arm, handshake, joint_positions, zero[1],
-                    args, verification_pairs, solver, obstacle_cache,
+                    verification_pairs, solver, obstacle_cache,
                     optimize=False, orbit=orbit)
             best = (zero, zero_lead_in, zero_motion)
 
@@ -1051,13 +1051,13 @@ def blend_head_to_post_process(robot, motion, handshake):
 
 
 def _plan_from_start(robot, robot_arm, handshake, joint_positions, base_start,
-                     args, verification_pairs, solver, obstacle_cache, orbit,
-                     optimize=True):
+                     verification_pairs, solver, obstacle_cache, orbit,
+                     optimize=True, force_optimize=False):
     """台車の始点 ``base_start`` から 1 人分の軌道を計画する。
 
-    線形補間を検証し、通ればそれを返す。通らなければ jaxls で最適化する
-    (検証に通らなければ余裕の大きい方を ``verified: false`` で返す)。
-    ``optimize`` が偽なら最適化しない。
+    線形補間を検証し、通ればそれを返す (``force_optimize`` なら通っても最適化
+    する)。通らなければ jaxls で最適化する (検証に通らなければ余裕の大きい方を
+    ``verified: false`` で返す)。``optimize`` が偽なら最適化しない。
     """
     link_list, joint_list, q_start, base_start, q_goal, base_goal = \
         build_start_and_goal(robot, robot_arm, handshake, base_start,
@@ -1082,7 +1082,7 @@ def _plan_from_start(robot, robot_arm, handshake, joint_positions, base_start,
             verified=motion_passes(distances, clearances),
             attempt=attempt,
             cost=cost,
-            n_waypoints=args.n_waypoints,
+            n_waypoints=DEFAULT_N_WAYPOINTS,
             dt=DEFAULT_DT,
             robot_arm=robot_arm,
             joint_names=joint_names,
@@ -1109,11 +1109,10 @@ def _plan_from_start(robot, robot_arm, handshake, joint_positions, base_start,
         return candidate
 
     initial_traj = build_initial_trajectory(
-        q_start, base_start, q_goal, base_goal, args.n_waypoints,
+        q_start, base_start, q_goal, base_goal, DEFAULT_N_WAYPOINTS,
         orbit=orbit)
     best = record(make_candidate(initial_traj, 'linear'))
-    if (best['verified'] and not getattr(args, 'force_optimize', False)) \
-            or not optimize:
+    if (best['verified'] and not force_optimize) or not optimize:
         return best
 
     # 検証で台車・腕が動いたので、台車を原点・腕を始点に戻す。
@@ -1122,22 +1121,20 @@ def _plan_from_start(robot, robot_arm, handshake, joint_positions, base_start,
     for joint, angle in zip(joint_list, q_start):
         joint.joint_angle(float(angle))
 
-    activation_distance = getattr(args, 'collision_activation_distance',
-                                  DEFAULT_COLLISION_ACTIVATION_DISTANCE)
+    activation_distance = DEFAULT_COLLISION_ACTIVATION_DISTANCE
     world_obstacles = human_body_cylinder_obstacles(
         joint_positions, hand=handshake.get('offered_hand'),
         activation_distance=activation_distance)
     collision_link_list = spik.collision_link_list_for_arm(robot)
     problem = build_problem(
-        robot, robot_arm, link_list, args.n_waypoints, DEFAULT_DT,
+        robot, robot_arm, link_list, DEFAULT_N_WAYPOINTS, DEFAULT_DT,
         world_obstacles, collision_link_list,
         activation_distance,
         DEFAULT_SELF_COLLISION_ACTIVATION_DISTANCE,
         DEFAULT_SMOOTHNESS_WEIGHT, DEFAULT_ACCELERATION_WEIGHT,
         collision_weight=100.0,
         self_collision_weight=100.0,
-        **approach_problem_options(robot, robot_arm, collision_link_list,
-                                   args))
+        **approach_problem_options(robot, robot_arm, collision_link_list))
     solve_start = time.time()
     result = solver.solve(problem, initial_traj)
     candidate = record(make_candidate(
@@ -1148,7 +1145,7 @@ def _plan_from_start(robot, robot_arm, handshake, joint_positions, base_start,
     return best
 
 
-def _warmup_solver(robot, solver, args):
+def _warmup_solver(robot, solver):
     """左右両腕の軌道最適化を 1 回ずつ解き jit コンパイルを済ませる
     (cache key は障害物の個数のみなので空の骨格で足りる)。"""
     world_obstacles = human_body_cylinder_obstacles({})
@@ -1165,17 +1162,15 @@ def _warmup_solver(robot, solver, args):
         base_goal = np.array([0.3, 0.0, 0.1])
         collision_link_list = spik.collision_link_list_for_arm(robot)
         problem = build_problem(
-            robot, robot_arm, link_list, args.n_waypoints, DEFAULT_DT,
+            robot, robot_arm, link_list, DEFAULT_N_WAYPOINTS, DEFAULT_DT,
             world_obstacles, collision_link_list,
-            getattr(args, 'collision_activation_distance',
-                    DEFAULT_COLLISION_ACTIVATION_DISTANCE),
+            DEFAULT_COLLISION_ACTIVATION_DISTANCE,
             DEFAULT_SELF_COLLISION_ACTIVATION_DISTANCE,
             DEFAULT_SMOOTHNESS_WEIGHT, DEFAULT_ACCELERATION_WEIGHT,
             collision_weight=100.0, self_collision_weight=100.0,
-            **approach_problem_options(robot, robot_arm, collision_link_list,
-                                       args))
+            **approach_problem_options(robot, robot_arm, collision_link_list))
         initial_traj = build_initial_trajectory(
-            q_start, base_start, q_goal, base_goal, args.n_waypoints)
+            q_start, base_start, q_goal, base_goal, DEFAULT_N_WAYPOINTS)
         solver.solve(problem, initial_traj)
         print('[warmup] {}腕: 軌道最適化のトレース/コンパイル {:.1f} 秒'
               .format(robot_arm, time.time() - warmup_start))
@@ -1229,33 +1224,8 @@ def main():
         '--wait-file', type=str, default=None,
         help='warmup 後、このファイルができるまで待ってから --input-dir を読む。')
     parser.add_argument(
-        '--approach-distance', type=float,
-        default=DEFAULT_APPROACH_DISTANCE,
-        help='接近開始位置の円の半径への上乗せ [m] (既定 {})。'.format(
-            DEFAULT_APPROACH_DISTANCE))
-    parser.add_argument(
-        '--initial-base-pose', type=float, nargs=3,
-        default=list(INITIAL_BASE_POSE), metavar=('X', 'Y', 'YAW'),
-        help='ロボットの初期台車姿勢 [m, m, rad] (IK と同じ座標系)。')
-    parser.add_argument(
-        '--n-waypoints', type=int, default=DEFAULT_N_WAYPOINTS,
-        help='軌道の waypoint 数 (既定 {})。'.format(DEFAULT_N_WAYPOINTS))
-    parser.add_argument(
-        '--max-iterations', type=int, default=DEFAULT_MAX_ITERATIONS,
-        help='jaxls の最大反復回数 (既定 {})。'.format(
-            DEFAULT_MAX_ITERATIONS))
-    parser.add_argument(
         '--force-optimize', action='store_true',
         help='最適化なしの軌道が通っても必ず jaxls で最適化する (計測用)。')
-    parser.add_argument(
-        '--collision-activation-distance', type=float,
-        default=DEFAULT_COLLISION_ACTIVATION_DISTANCE,
-        help='人体との干渉コストが働き始める距離 [m] (既定 {})。'.format(
-            DEFAULT_COLLISION_ACTIVATION_DISTANCE))
-    parser.add_argument(
-        '--torso-surface-offset', type=float, default=0.0,
-        help='体幹の関節を体の奥へずらす距離 [m] (solve_palm_ik.py と同じ値、'
-            '実カメラなら {})。'.format(spik.DEFAULT_TORSO_SURFACE_OFFSET))
     parser.add_argument(
         '--side-by-side-transition', action='store_true',
         help='押し込み後の横並び移動も計画し transition に保存する。実機ノード '
@@ -1263,44 +1233,7 @@ def main():
              '(transition)、寄せと残りの掌の向きは裏の計画と同じ '
              'refine_transition で解く (transition_refined、実行する方は '
              'transition_executed)。')
-    parser.add_argument(
-        '--no-refine-budget', action='store_true',
-        help='裏の計画 (refine_transition) を、実機ノードで横並び移動を始める '
-             '時刻 (transition_start_time) で打ち切らず最後まで解く。')
-    parser.add_argument(
-        '--plan-time-limit', type=float, default=spik.PLAN_TIME_LIMIT,
-        help='1 人の計画全体 (IK -> 軌道計画 -> 確保する横並び移動) の時間の '
-             '上限 [秒] (実機ノードと同じ、既定 {})。IK の時間は握手姿勢 JSON '
-             'の collision_ik_time + candidate_selection_time を引く。0 以下なら'
-             '上限なし。'.format(spik.PLAN_TIME_LIMIT))
-    parser.add_argument(
-        '--collision-pairs', type=str,
-        default=DEFAULT_COLLISION_PAIRS_PATH,
-        help='横並び移動のバッチ IK と軌道最適化で使う干渉ペア。')
-    parser.add_argument(
-        '--goal-leg-rise', choices=sbs.GOAL_LEG_RISE_MODES,
-        default=sbs.GOAL_LEG_RISE,
-        help='横並び移動で腰を押し込み終了時より上げるか ('
-            'strict: 上げない、fallback: 候補がなくなるときだけ制限なし、'
-            '既定 {})。'.format(sbs.GOAL_LEG_RISE))
-    parser.add_argument(
-        '--leg-rise-allow', type=float, default=None,
-        help='strict のとき横並びで腰が上がってよい量 [m] (既定 {})。'.format(
-            spik.LEG_RISE_ALLOW))
-    parser.add_argument(
-        '--leg-low-margin', type=float, default=None,
-        help='足首の上限・膝の下限を全域幅のこの割合だけ狭める '
-            '(solve_palm_ik.py と同じにする)。')
-    sbs.add_human_arm_arguments(parser)
     args = parser.parse_args()
-    sbs.apply_human_arm_arguments(args)
-    if args.leg_low_margin is not None:
-        spik.LEG_LOW_SIDE_MARGIN_RATIO = args.leg_low_margin
-    if args.leg_rise_allow is not None:
-        sbs.GOAL_LEG_RISE_TOLERANCE = args.leg_rise_allow
-        sbs.PATH_LEG_RISE_TOLERANCE = args.leg_rise_allow
-        spik.LEG_RISE_PIN_TOLERANCE = 2.0 * args.leg_rise_allow
-    sbs.GOAL_LEG_RISE = args.goal_leg_rise
     import qprof
     qprof.install()  # MFIX_QPROF のときだけ時間の内訳を測る (無ければ何もしない)
 
@@ -1325,22 +1258,22 @@ def main():
     print('[collision-verify] 軌道の事後検証は mixed モデルの {} 組で行います。'
           .format(len(verification_pairs)))
     # jit キャッシュのためソルバーは人物間で使い回す。
-    solver = create_solver('jaxls', max_iterations=args.max_iterations,
+    solver = create_solver('jaxls', max_iterations=DEFAULT_MAX_ITERATIONS,
                            verbose=False)
     # JaxBackend は作成時に x64 を有効にする。warmup が先だと float32 で
     # コンパイルされ、本番で再コンパイルが起きる。
     import jax
     jax.config.update('jax_enable_x64', True)
-    _warmup_solver(robot, solver, args)
+    _warmup_solver(robot, solver)
 
     transition_pairs = None
     base_limits = [tuple(spik.DEFAULT_BASE_X_RANGE),
                    tuple(spik.DEFAULT_BASE_Y_RANGE),
                    tuple(spik.DEFAULT_BASE_YAW_RANGE)]
     if args.side_by_side_transition:
-        if os.path.exists(args.collision_pairs):
+        if os.path.exists(DEFAULT_COLLISION_PAIRS_PATH):
             transition_pairs = spik.load_collision_pairs(
-                args.collision_pairs, robot)
+                DEFAULT_COLLISION_PAIRS_PATH, robot)
         # 最初のバッチ IK は台車の全可動域で解く (狭いと以後の結果が壊れる)。
         for robot_arm, hand in (('l', 'R'), ('r', 'L')):
             picked, _, _ = spik.solve_person_ik(
@@ -1398,29 +1331,26 @@ def main():
             human_xy = np.array([spik.HUMAN_FRONT_DISTANCE, 0.0])
 
         # 計画全体の締め切り (実機ノードと同じ)。IK にかかった時間を引く。
-        deadline = None
-        if args.plan_time_limit > 0:
-            deadline = time.time() + args.plan_time_limit - (
-                (handshake.get('collision_ik_time') or 0.0)
-                + (handshake.get('candidate_selection_time') or 0.0))
-            if time.time() >= deadline:
-                json_io.save_json(out_path,
-                                  not_planned_result('plan_timed_out'))
-                n_not_planned += 1
-                print('[{}/{}] {} -> {} (not planned: IK で計画の時間の上限 '
-                      '{:.1f} 秒を過ぎた)'.format(
-                          i + 1, len(files), os.path.basename(path), out_path,
-                          args.plan_time_limit))
-                continue
+        deadline = time.time() + spik.PLAN_TIME_LIMIT - (
+            (handshake.get('collision_ik_time') or 0.0)
+            + (handshake.get('candidate_selection_time') or 0.0))
+        if time.time() >= deadline:
+            json_io.save_json(out_path, not_planned_result('plan_timed_out'))
+            n_not_planned += 1
+            print('[{}/{}] {} -> {} (not planned: IK で計画の時間の上限 '
+                  '{:.1f} 秒を過ぎた)'.format(
+                      i + 1, len(files), os.path.basename(path), out_path,
+                      spik.PLAN_TIME_LIMIT))
+            continue
 
-        # 干渉判定用に体幹をずらした骨格。
+        # 干渉判定用の骨格 (合成骨格は体幹をずらさない)。
         collision_joints = spik.shift_torso_joints_from_surface(
-            joint_positions, offset, args.torso_surface_offset)
+            joint_positions, offset, 0.0)
         result = plan_person_motion(
             robot, handshake['robot_arm'], handshake, collision_joints,
-            human_xy, args, verification_pairs, solver,
-            initial_base_pose=np.array(args.initial_base_pose),
-            deadline=deadline)
+            human_xy, verification_pairs, solver,
+            initial_base_pose=np.array(INITIAL_BASE_POSE),
+            deadline=deadline, force_optimize=args.force_optimize)
         n_total += 1
         n_optimized += int(result['optimized'])
         n_verified += int(result['verified'])
@@ -1448,16 +1378,12 @@ def main():
                 # transition_start_time) までに終わらなければ止めて確保した
                 # 計画を使う。実行するのは確保した計画以上に進めた方
                 # (_refined_transition_waypoints と同じ)。
-                budget = (None if args.no_refine_budget else
-                          transition_start_time(
-                              robot, result, handshake,
-                              args.initial_base_pose))
+                budget = transition_start_time(
+                    robot, result, handshake, INITIAL_BASE_POSE)
                 stop = threading.Event()
-                timer = None
-                if budget is not None:
-                    timer = threading.Timer(budget, stop.set)
-                    timer.daemon = True
-                    timer.start()
+                timer = threading.Timer(budget, stop.set)
+                timer.daemon = True
+                timer.start()
                 refine_t0 = time.time()
                 try:
                     refined = sbs.refine_transition(*common, transition,
@@ -1465,8 +1391,7 @@ def main():
                 except sbs.TransitionStopped:
                     refined = None
                 finally:
-                    if timer is not None:
-                        timer.cancel()
+                    timer.cancel()
                 result['transition_refine'] = dict(
                     budget=budget, time=time.time() - refine_t0,
                     in_time=refined is not None)
@@ -1478,10 +1403,8 @@ def main():
                     and refined['fraction'] >= transition['fraction']
                     else 'secured')
                 print('  [transition] 横並び移動 (裏の計画、{:.1f} 秒、横並びの'
-                      '開始まで {}): {}'.format(
-                          time.time() - refine_t0,
-                          '-' if budget is None
-                          else '{:.1f} 秒'.format(budget),
+                      '開始まで {:.1f} 秒): {}'.format(
+                          time.time() - refine_t0, budget,
                           '間に合わず確保した計画' if refined is None
                           else sbs.transition_summary(refined)))
         json_io.save_json(out_path, result)

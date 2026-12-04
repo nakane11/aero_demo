@@ -20,12 +20,16 @@ from aero_demo.palm_plane import THUMB_LANDMARKS
 from aero_demo.people_pose_types import CameraIntrinsics
 from aero_demo.people_pose_types import HAND_SEQUENCE, INDEX2LIMBNAME
 
-__all__ = ['CameraIntrinsics', 'PeoplePoseEstimator']
+__all__ = ['CameraIntrinsics', 'FAR_MASK_DEPTH', 'PeoplePoseEstimator']
 
 logger = logging.getLogger(__name__)
 
 # estimate_hands_3d で検出する手の最大数。
 MAX_NUM_HANDS = 2
+# 実機ではこれ [m] より遠い画素を塗ってから見張り・骨格・手を検出する
+# (``mask_far_pixels``、後ろの人だかりを見ない)。実機の差し出し 40 回では、
+# 体幹はどれもロボットから 2.2 m 以内だった。
+FAR_MASK_DEPTH = 2.5
 
 
 class PeoplePoseEstimator(object):

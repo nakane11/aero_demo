@@ -278,10 +278,6 @@ def main():
             '~/SMPL_python_v.1.0.0/smpl/models/'
             'basicModel_f_lbs_10_207_0_v1.0.0.pkl'),
         help='SMPL (女性) モデル .pkl のパス (無ければ男性のみ)。')
-    parser.add_argument('--client-wait-timeout', type=float, default=30.0,
-                        help='ブラウザ接続を待つ 1 回あたりの秒数。')
-    parser.add_argument('--no-open-browser', action='store_true',
-                        help='ブラウザを自動で開かない。')
     args = parser.parse_args()
 
     names = iter_common_names(args.skeleton_dir, args.handshake_dir)
@@ -352,8 +348,8 @@ def main():
     # スライダーは robot と overlay の姿勢を食い違わせるので消す。
     remove_joint_angle_gui(viewer)
     remove_obstacles_gui(viewer)
-    viewer.show(open_browser=not args.no_open_browser)
-    viewer_nav.wait_for_client(viewer, args.client_wait_timeout)
+    viewer.show(open_browser=True)
+    viewer_nav.wait_for_client(viewer)
     viewer_nav.set_front_view(viewer)
 
     # IK 失敗時だけ表示する Axis。

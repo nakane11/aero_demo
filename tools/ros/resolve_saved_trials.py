@@ -19,7 +19,6 @@
 保存時の ``handshakes/``・``motions/`` があれば、そのときの段階
 (``saved_stage``) も並べて出す。
 
-ノードのオプション (``--torso-surface-offset`` など) はそのまま渡せる。
 カメラ光軸は TF を引かず既定値を使う。
 
 Usage
@@ -27,7 +26,7 @@ Usage
     python3 tools/ros/resolve_saved_trials.py data/real/2026-10-13/logs
     python3 tools/ros/resolve_saved_trials.py \\
         data/real/2026-10-13/logs data/real/2026-10-15/logs \\
-        --out /tmp/resolve.json --torso-surface-offset 0.10
+        --out /tmp/resolve.json
 """
 
 import argparse
@@ -102,7 +101,7 @@ def approach_heading_metrics(motion, palm_position):
             np.max(np.abs(bearing)))))
 
 
-def resolve_trial(planner, args, data_dir, name, attempt):
+def resolve_trial(planner, data_dir, name, attempt):
     """1 試行を解き直して記録 (dict) を返す。"""
     joint_positions = spik.load_skeleton_json(
         os.path.join(data_dir, 'skeletons', name))
@@ -167,7 +166,7 @@ def resolve_trial(planner, args, data_dir, name, attempt):
     return record
 
 
-def resolve_transition_only(planner, args, data_dir, name):
+def resolve_transition_only(planner, data_dir, name):
     """保存時の押し込み姿勢 (``handshakes/``) から横並び移動だけを解き直した
     記録を返す (保存時に押し込みまで解けていなければ None)。IK・軌道の揺れを
     除いて横並び移動の変更を比べるため。"""
@@ -186,23 +185,21 @@ def resolve_transition_only(planner, args, data_dir, name):
     translated_joints = spik.translate_joint_positions(
         joint_positions, offset)
     collision_joints = spik.shift_torso_joints_from_surface(
-        translated_joints, offset, args.torso_surface_offset)
+        translated_joints, offset, spik.DEFAULT_TORSO_SURFACE_OFFSET)
     # untranslate_result の逆。
     post = dict(post)
     for key in ('target_position', 'base_position'):
         post[key] = [post[key][0] + offset[0], post[key][1] + offset[1]] + \
             list(post[key][2:])
-    # ノードと同じく、計画全体の締め切り (--plan-time-limit) から保存時の IK と
+    # ノードと同じく、計画全体の締め切り (PLAN_TIME_LIMIT) から保存時の IK と
     # 軌道計画にかかった時間を引いた残りで解く。
-    time_limit = None
-    if args.plan_time_limit is not None and args.plan_time_limit > 0:
-        spent = ((result.get('collision_ik_time') or 0.0)
-                 + (result.get('candidate_selection_time') or 0.0))
-        motion_path = os.path.join(data_dir, 'motions', name)
-        if os.path.exists(motion_path):
-            with open(motion_path) as f:
-                spent += json.load(f).get('compute_time') or 0.0
-        time_limit = max(0.0, args.plan_time_limit - spent)
+    spent = ((result.get('collision_ik_time') or 0.0)
+             + (result.get('candidate_selection_time') or 0.0))
+    motion_path = os.path.join(data_dir, 'motions', name)
+    if os.path.exists(motion_path):
+        with open(motion_path) as f:
+            spent += json.load(f).get('compute_time') or 0.0
+    time_limit = max(0.0, rcpt.PLAN_TIME_LIMIT - spent)
     np.random.seed(zlib.crc32(name.encode()))
     t0 = time.time()
     transition = rcpt.sbs.plan_transition(
@@ -245,9 +242,7 @@ def resolve_transition_only(planner, args, data_dir, name):
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description=__doc__.split('\n')[0],
-        epilog='これ以外のオプションは run_camera_pipeline_test.py に渡す。')
+    parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument(
         'data_dirs', nargs='+',
         help='skeletons/ と palms/ を持つディレクトリ (複数可)。')
@@ -259,12 +254,9 @@ def main():
     parser.add_argument('--transition-only', action='store_true',
                         help='保存時の押し込み姿勢から横並び移動だけを解き'
                              '直す (保存時に押し込みまで解けた試行だけ)。')
-    rcpt.sbs.add_human_arm_arguments(parser)
-    my_args, node_argv = parser.parse_known_args()
-    rcpt.sbs.apply_human_arm_arguments(my_args)
-    args = rcpt.build_arg_parser().parse_args(node_argv)
+    my_args = parser.parse_args()
 
-    planner = rcpt.HandshakePlanner(args)
+    planner = rcpt.HandshakePlanner()
     spik.attach_camera_optical_coords(planner.robot)
     # ノードと同じ初期姿勢から warmup する (バッチ IK の初回呼び出しの
     # 可動域の扱いもノードと揃えるため)。
@@ -277,11 +269,11 @@ def main():
     records = []
     for i, (data_dir, name) in enumerate(trials):
         if my_args.transition_only:
-            record = resolve_transition_only(planner, args, data_dir, name)
+            record = resolve_transition_only(planner, data_dir, name)
             if record is None:
                 continue
         else:
-            record = resolve_trial(planner, args, data_dir, name, i + 1)
+            record = resolve_trial(planner, data_dir, name, i + 1)
         motion = record.pop('motion', None)
         if my_args.motion_dir and motion is not None:
             # 別のディレクトリの同じ名前と区別するため、親の名前を前に付ける。

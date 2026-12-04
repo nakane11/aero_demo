@@ -308,14 +308,6 @@ def main():
             '~/SMPL_python_v.1.0.0/smpl/models/'
             'basicModel_f_lbs_10_207_0_v1.0.0.pkl'),
         help='SMPL (女性) モデル .pkl のパス (無ければ男性のみ)。')
-    parser.add_argument(
-        '--no-hand', dest='use_hand', action='store_false',
-        help='指関節なしの URDF で表示する。')
-    parser.set_defaults(use_hand=True)
-    parser.add_argument('--client-wait-timeout', type=float, default=30.0,
-                        help='ブラウザ接続を待つ 1 回あたりの秒数。')
-    parser.add_argument('--no-open-browser', action='store_true',
-                        help='ブラウザを自動で開かない。')
     args = parser.parse_args()
 
     names = iter_common_names(
@@ -330,7 +322,7 @@ def main():
 
     models_by_gender = dict(
         load_smpl_models(args.model_path, args.female_model_path))
-    robot = load_aero(use_hand=args.use_hand)
+    robot = load_aero(use_hand=True)
 
     viewer = ViserViewer(draw_grid=True)
     controls = PlaybackControls(viewer, DEFAULT_PLAYBACK_FPS)
@@ -348,8 +340,8 @@ def main():
     # スライダーは robot と overlay の姿勢を食い違わせるので消す。
     remove_joint_angle_gui(viewer)
     remove_obstacles_gui(viewer)
-    viewer.show(open_browser=not args.no_open_browser)
-    viewer_nav.wait_for_client(viewer, args.client_wait_timeout)
+    viewer.show(open_browser=True)
+    viewer_nav.wait_for_client(viewer)
     viewer_nav.set_front_view(viewer)
 
     def set_link_visible(link, visible):

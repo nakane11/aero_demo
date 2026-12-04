@@ -28,7 +28,9 @@ NODE = '/run_camera_pipeline_test'
 class RosBridge(object):
     """受け取った最新の値を持つ (コールバックは rospy のスレッドから来る)。"""
 
-    def __init__(self, joint_states_topic='/joint_states'):
+    JOINT_STATES_TOPIC = '/joint_states'
+
+    def __init__(self):
         """実機ノード ``NODE`` の ``~status`` などと、カメラ画像としてその
         ``~skeleton_image`` を受け取る。"""
         rospy.init_node('handshake_viewer', anonymous=True,
@@ -55,7 +57,7 @@ class RosBridge(object):
             rospy.Subscriber(self.node + '/skeleton_image',
                              Image, self._on_image, queue_size=1,
                              buff_size=2 ** 24),
-            rospy.Subscriber(joint_states_topic, JointState,
+            rospy.Subscriber(self.JOINT_STATES_TOPIC, JointState,
                              self._on_joint_states, queue_size=1),
         ]
 

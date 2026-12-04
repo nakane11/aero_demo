@@ -89,9 +89,6 @@ def turn_candidates_deg(hand, palm):
     return (0.0, thumb_deg, pinky_deg)
 
 
-# ``turn_candidates_deg`` が返す候補数。
-NUM_TURN_CANDIDATES = 3
-
 # 人の手に対して使うロボットの腕 (同じ方向を向いて反対側の手で繋ぐ)。
 DEFAULT_ROBOT_ARM = {'L': 'r', 'R': 'l'}
 
@@ -149,10 +146,7 @@ PRESS_IN_CURVE_EXPONENT = 4.0
 PRESS_IN_BASE_RATIO = 1.0
 # 押し込み区間の手先目標の数 (hover を含まず最終目標を含む)。
 PRESS_IN_PATH_POINTS = 8
-# 押し込み区間で腰を上げないか: 'strict' は脚を腰が高くなる側へ動かさない
-# (解けなければ失敗)、'fallback' は解けないときだけ制限なし。
-PRESS_IN_LEG_RISE = 'strict'
-PRESS_IN_LEG_RISE_MODES = ('strict', 'fallback')
+# 押し込み区間では脚を腰が高くなる側へ動かさない (解けなければ失敗)。
 # 押し込みで腰が上がってよい量 [m]。LEG_RISE_PIN_TOLERANCE は脚の関節を直前の
 # 角度に合わせるときの許容 [rad] (その 2 倍)。
 LEG_RISE_ALLOW = 0.20  # [m]
@@ -191,9 +185,6 @@ REFINE_LEG_STAGES = (('fixed', True, None),
 # 検出した掌の向きのままでは解けないとき、向きを計画時の掌へ寄せる割合 (0: 検出した向き、
 # 1: 計画時の向き、位置は常に検出した位置)。この順に試す (``refine_post_process``)。
 REFINE_ROTATION_BLENDS = (0.0, 0.5, 1.0)
-# True: 脚の段階ごとに向きの寄せを順に試す (脚固定で寄せた解を、脚を動かす解より
-# 先に試す)。False: 向きの寄せごとに脚の段階を順に試す。
-REFINE_STAGE_MAJOR = True
 
 # pick_verified_candidate が事後検証・後処理を試す候補数の上限 (None = 無制限)。
 DEFAULT_POST_PROCESS_MAX_CANDIDATES = None
@@ -2774,14 +2765,9 @@ def _narrow_leg_limits(robot, limits, leg_range):
     robot.knee_joint.max_angle = min(knee_max, knee + leg_range)
 
 
-def solve_press_in(robot, robot_arm, palm, target_rot, leg_rise=None,
-                   **kwargs):
-    """``_solve_press_in`` を ``leg_rise`` (None なら ``PRESS_IN_LEG_RISE``) の
-    方針で解く。脚の角度を ``posture_goal`` で決めるとき (``fix_legs`` と一緒) は、腰を上げない側の制限は
-    使わない (計画の押し込み後の脚へ動かすため)。"""
-    global LAST_PRESS_IN_PARTIAL, LAST_PRESS_IN_FAILURE
-    if leg_rise is None:
-        leg_rise = PRESS_IN_LEG_RISE
+def solve_press_in(robot, robot_arm, palm, target_rot, **kwargs):
+    """``_solve_press_in`` を、脚を腰が高くなる側へ動かさずに解く。脚の角度を ``posture_goal`` で
+    決めるとき (``fix_legs`` と一緒) は、その制限は使わない (計画の押し込み後の脚へ動かすため)。"""
     if (kwargs.get('posture_goal') is not None
             and kwargs.get('fix_legs')):
         return _solve_press_in(robot, robot_arm, palm, target_rot,
@@ -2789,17 +2775,6 @@ def solve_press_in(robot, robot_arm, palm, target_rot, leg_rise=None,
     start_time = time.time()
     post = _solve_press_in(robot, robot_arm, palm, target_rot,
                            limit_legs=True, **kwargs)
-    if post is None and leg_rise == 'fallback':
-        first =(LAST_PRESS_IN_PARTIAL, LAST_PRESS_IN_FAILURE)
-        post = _solve_press_in(robot, robot_arm, palm, target_rot,
-                               limit_legs=False, **kwargs)
-        # 途中までの経路は、最終目標に近い方を残す。
-        if post is None and first[0] is not None and (
-                LAST_PRESS_IN_PARTIAL is None
-                or first[0]['remaining'] < LAST_PRESS_IN_PARTIAL['remaining']):
-            LAST_PRESS_IN_PARTIAL, LAST_PRESS_IN_FAILURE = first
-        if post is not None:
-            post['leg_rise_fallback'] = True
     if post is not None:
         post['compute_time'] = time.time() - start_time
     return post
@@ -2827,9 +2802,9 @@ def _solve_press_in(robot, robot_arm, palm, target_rot,
     ``fix_legs``: 脚を IK で動かさない。``leg_range`` [rad]: 足首・膝を今の角度から両側にこの幅まで。
     ``skip_unreachable``: 先頭の点が可動域で届かないとき、届く点から始める (最終目標より手前のみ)。
     ``posture_goal`` (``fix_legs`` のときだけ): 押し込み後の姿勢 ``{関節名: 角度}`` (計画の押し込み後)。押し込み
-    後はこの姿勢を初期値に脚を固定して解く。途中の点は、直前の点の解から hover → 押し込み後 (``PRESS_IN_PATH_FINAL_FIRST``
-    なら先に解いた押し込み後) の補間の進みだけ寄せた姿勢を初期値に、脚を固定して解けなければ脚も動かして解く。
-    手先目標は ``PRESS_IN_PATH_BLEND_FROM_HOVER`` なら hover の手先から押し込みの曲線へ寄せる。
+    後はこの姿勢を初期値に脚を固定して解く。押し込み後を先に解き、途中の点は、直前の点の解から hover →
+    押し込み後の補間の進みだけ寄せた姿勢を初期値に、脚を固定して解けなければ脚も動かして解く。
+    手先目標は hover の手先から押し込みの曲線へ寄せる。
     """
     if not fix_legs:
         posture_goal = None
@@ -2870,18 +2845,15 @@ LAST_PRESS_IN_PARTIAL = None
 # (pick_verified_candidate の partial_press_max_remaining の既定)。
 PARTIAL_PRESS_MAX_REMAINING = 0.08
 
-# ``posture_goal`` で解く押し込み (hover での解き直し) で、押し込み後の姿勢を先に解き、途中の点を hover と
-# その姿勢の間の補間 (直前の点の解から寄せる) を初期値に、脚を補間の角度に固定して解くか (解けなければ脚も
+# ``posture_goal`` で解く押し込み (hover での解き直し) は、押し込み後の姿勢を先に解き、途中の点を hover と
+# その姿勢の間の補間 (直前の点の解から寄せる) を初期値に、脚を補間の角度に固定して解く (解けなければ脚も
 # 動かす)。途中の点の脚を IK に任せると、最初の点で脚・腰が大きく動き、押し込み後で posture_goal の脚へ
-# 戻る (11/30 試行1 で腰・膝が往復した)。押し込み後が解けなければ従来の順に解く。
-PRESS_IN_PATH_FINAL_FIRST = True
-# ``posture_goal`` で解く押し込みの途中の点の手先目標を、hover の手先から始め、進み u とともに検出し直した掌の
-# 押し込みの曲線へ寄せるか (hover の手先とのずれを (1 - u) 倍で足し、向きも hover の向きから寄せる)。
-# 検出し直した掌の曲線の先頭は hover から数 cm 離れ、前へ傾かないと届かず押し込み後で戻る。
-PRESS_IN_PATH_BLEND_FROM_HOVER = True
-# PRESS_IN_PATH_FINAL_FIRST で解く途中の点で、直前の点からの関節の変化 (首を除く最大) がこれ [度] を超えたら、
-# 別の初期値からも解いて変化の最も小さい解を採る (11/27 16:24 の試行で腰が 1 点だけ別の曲げ方へ移り、押し込み後で
-# 戻った)。
+# 戻る。押し込み後が解けなければ hover から順に解く。
+# 途中の点の手先目標は、hover の手先から始め、進み u とともに検出し直した掌の押し込みの曲線へ寄せる
+# (hover の手先とのずれを (1 - u) 倍で足し、向きも hover の向きから寄せる)。検出し直した掌の曲線の先頭は
+# hover から数 cm 離れ、前へ傾かないと届かず押し込み後で戻る。
+# 押し込み後を先に解いたときの途中の点で、直前の点からの関節の変化 (首を除く最大) がこれ [度] を超えたら、
+# 別の初期値からも解いて変化の最も小さい解を採る (腰が 1 点だけ別の曲げ方へ移り、押し込み後で戻ることがある)。
 PRESS_IN_PATH_MAX_STEP_DEG = 8.0
 
 
@@ -2946,7 +2918,7 @@ def _solve_press_in_path(robot, robot_arm, palm, target_rot, stop, thre,
         sync_leg_mimics(robot)
     whole_body = getattr(robot, '{}arm_whole_body'.format(robot_arm))
     # posture_goal があるときは、途中の点の脚は IK で動かす (脚を補間の角度に縛ると、腰の高さが合わず途中の点で
-    # 届かないことがある)。押し込み後だけ脚を固定する。PRESS_IN_PATH_FINAL_FIRST で押し込み後が先に解けたときは、
+    # 届かないことがある)。押し込み後だけ脚を固定する。押し込み後が先に解けたときは、
     # 途中の点もまず脚を補間の角度に固定して (upper_links) 解く。
     body_links = _body_link_list(whole_body, fix_legs and posture_goal is None)
     upper_links = _body_link_list(whole_body, True)
@@ -2997,16 +2969,16 @@ def _solve_press_in_path(robot, robot_arm, palm, target_rot, stop, thre,
             pos=(position + hover_hand[0] * (1.0 - u)).tolist(),
             rot=_blend_rotation(hover_hand[1], target_rot, u))
 
-    # hover の手先と検出し直した掌の曲線の先頭とのずれ・hover の手先の向き (PRESS_IN_PATH_BLEND_FROM_HOVER)。
+    # hover の手先と検出し直した掌の曲線の先頭とのずれ・hover の手先の向き。
     hover_hand = None
-    if posture_goal is not None and PRESS_IN_PATH_BLEND_FROM_HOVER:
+    if posture_goal is not None:
         hover_hand = (np.asarray(move_target.worldpos(), dtype=np.float64)
                       - press_in_target_position(palm, target_rot, 0.0),
                       np.asarray(move_target.worldrot(), dtype=np.float64).copy())
 
-    # 押し込み後を先に解く (PRESS_IN_PATH_FINAL_FIRST)。解けたら途中の点はその姿勢へ向けて補間する。
+    # 押し込み後を先に解く。解けたら途中の点はその姿勢へ向けて補間する。
     final_first = None
-    if posture_goal is not None and PRESS_IN_PATH_FINAL_FIRST:
+    if posture_goal is not None:
         final_post = solve_final()
         if final_post is not None:
             final_first = (final_post, robot.copy_worldcoords(),
@@ -3302,9 +3274,7 @@ def _refine_post_process(robot, robot_arm, palm, turn_deg, planned_post,
     used = None
     # 脚の段階を外側に回す (脚を固定したまま向きを寄せた解を、脚を動かす解より
     # 先に試す)。実機の補正はほぼ脚固定で解けるので、脚を動かす段階の失敗を待つと遅い。
-    order = ([(stage, c) for stage in leg_stages for c in candidates]
-             if REFINE_STAGE_MAJOR else
-             [(stage, c) for c in candidates for stage in leg_stages])
+    order = [(stage, c) for stage in leg_stages for c in candidates]
     for (legs, fix_legs, leg_range), (blend, candidate, target_rot) in order:
         stage = dict(fix_legs=fix_legs, leg_range=leg_range,
                      posture_goal=posture_goal if fix_legs else None)
@@ -3338,36 +3308,6 @@ def _refine_post_process(robot, robot_arm, palm, turn_deg, planned_post,
                 legs=legs if post is not None else None, blend=used,
                 compute_time=time.time() - start_time)
     return info
-
-
-def simulate_final_correction(robot, robot_arm, result, palm, angle_vector,
-                              base_pose, trials, slip_xy, slip_yaw, rng):
-    """hover 目標で台車が一様乱数 (x/y ±``slip_xy`` [m]、yaw ±``slip_yaw`` [rad]) だけスリップしたと
-    仮定して ``refine_post_process`` を ``trials`` 回解き、各回の結果 (``slip`` 付き) のリストを返す。"""
-    robot.angle_vector(angle_vector)
-    robot.newcoords(base_pose)
-    base_rot = robot.base_link.worldrot().copy()
-    base_pos = robot.base_link.worldpos().copy()
-    records = []
-    for _ in range(trials):
-        dx, dy = rng.uniform(-slip_xy, slip_xy, size=2)
-        dyaw = rng.uniform(-slip_yaw, slip_yaw)
-        c, s = math.cos(dyaw), math.sin(dyaw)
-        slip_rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
-        # スリップ後の台車から見た掌を hover 目標のワールド系へ (B S^-1 B^-1)。
-        rot = base_rot @ slip_rot.T @ base_rot.T
-        pos = (base_pos - rot @ base_pos
-               - base_rot @ slip_rot.T @ np.array([dx, dy, 0.0]))
-        observed = transform_palm(palm, rot, pos)
-        robot.angle_vector(angle_vector)
-        robot.newcoords(base_pose)
-        info = refine_post_process(
-            robot, robot_arm, observed, result['turn_deg'],
-            result['post_process'])
-        info.pop('post_process')
-        info['slip'] = [float(dx), float(dy), float(dyaw)]
-        records.append(info)
-    return records
 
 
 def _base_front_offset(base_pose, standing_xy, facing):
@@ -3852,7 +3792,6 @@ def solve_person_ik(robot, palm, hand, robot_arm, collision_obstacles,
                         DEFAULT_POST_PROCESS_MAX_CANDIDATES),
                     front_offset_weight=DEFAULT_FRONT_OFFSET_WEIGHT,
                     facing_yaw_weight=DEFAULT_FACING_YAW_WEIGHT,
-                    n_turn_candidates=None,
                     hover_human_clearance=DEFAULT_HOVER_HUMAN_CLEARANCE,
                     collision_geometry=DEFAULT_IK_COLLISION_GEOMETRY,
                     placement_joint_positions=None,
@@ -3864,7 +3803,7 @@ def solve_person_ik(robot, palm, hand, robot_arm, collision_obstacles,
 
     ``palm``/``joint_positions`` は前方に平行移動済み。``verification_pairs`` (総当たり) で事後検証する。
     ``collision_pairs`` が None/空なら干渉回避なし (None は事後検証もなし)。
-    ``collision_joint_limit_margin_ratio`` はバッチ IK の間だけ適用。``n_turn_candidates`` は解く向きの数。
+    ``collision_joint_limit_margin_ratio`` はバッチ IK の間だけ適用。
 
     ``(picked, collision_ik_time, candidate_selection_time)`` を返す (時間は秒)。
     ``collect``・``exhaustive``・``accept``・
@@ -3874,7 +3813,7 @@ def solve_person_ik(robot, palm, hand, robot_arm, collision_obstacles,
     seed_arm_pose(robot, robot_arm)
     whole_body = getattr(robot, '{}arm_whole_body'.format(robot_arm))
     move_target = getattr(robot, '{}arm_end_coords'.format(robot_arm))
-    rots = palm_to_target_rots(palm, hand, robot_arm)[:n_turn_candidates]
+    rots = palm_to_target_rots(palm, hand, robot_arm)
     target_coords = [Coordinates(
         pos=palm_target_position(palm, rot).tolist(), rot=rot)
         for rot in rots]
@@ -4006,8 +3945,7 @@ def solve_person_ik_side_by_side(robot, palm, hand, robot_arm,
     picked = first[0]
     if picked is not None and picked[3] is not None:
         return first
-    rots = palm_to_target_rots(palm, hand, robot_arm)[
-        :kwargs.get('n_turn_candidates')]
+    rots = palm_to_target_rots(palm, hand, robot_arm)
     if not low_palm_shape_differs(palm, rots):
         return first
     if deadline is not None and time.time() >= deadline:
@@ -4231,8 +4169,6 @@ def _warmup_batch_ik(robot, base_limits, ik_kwargs):
 
 
 def main():
-    global PRESS_IN_ADVANCE, BOW_WEIGHT, PRESS_IN_LEG_RISE, \
-        LEG_RISE_PIN_TOLERANCE, LEG_LOW_SIDE_MARGIN_RATIO
     parser = argparse.ArgumentParser(
         description='掌の位置姿勢 JSON から、手を繋ぐ全身 IK (台車移動を含む) '
                     'を人物ごとに解いて JSON に保存する。')
@@ -4245,11 +4181,6 @@ def main():
         default=os.path.join(_SYNTHETIC_DIR, 'random_handshake_poses'),
         help='IK の結果 JSON の保存先 (入力と同じファイル名)。')
     parser.add_argument(
-        '--attempts-per-pose', type=int,
-        default=DEFAULT_ATTEMPTS_PER_POSE,
-        help='1 つの目標姿勢に対して振る初期値の数 (既定 {})。'.format(
-            DEFAULT_ATTEMPTS_PER_POSE))
-    parser.add_argument(
         '--skeleton-dir', type=str,
         default=os.path.join(_SYNTHETIC_DIR, 'random_human_poses'),
         help='骨格 JSON のディレクトリ (--input-dir と同じファイル名で対応)。'
@@ -4260,127 +4191,7 @@ def main():
         help='干渉回避でチェックする組の JSON (tools/build_collision_pairs.py '
             'が生成)。無ければ干渉回避と事後検証を無効にする (0 組なら干渉'
             '回避だけ無効)。')
-    parser.add_argument(
-        '--post-process-max-candidates', type=int,
-        default=DEFAULT_POST_PROCESS_MAX_CANDIDATES,
-        help='事後検証・後処理を試す候補数の上限 (既定・0 以下は無制限)。')
-    parser.add_argument(
-        '--final-correction-trials', type=int, default=0,
-        help='押し込み直前の最終補正を台車のスリップを乱数で与えてこの回数'
-            'だけ解き直し、結果の final_correction に記録する (既定 0)。')
-    parser.add_argument(
-        '--final-correction-slip', type=float, nargs=2, default=[0.03, 3.0],
-        metavar=('XY', 'YAW_DEG'),
-        help='--final-correction-trials のスリップの範囲 (±XY [m]、'
-            '±YAW_DEG [度])。')
-    parser.add_argument(
-        '--base-x-standing-margins', type=float, nargs='+',
-        default=list(DEFAULT_BASE_X_STANDING_MARGINS),
-        help='台車の x を人の立ち位置 ±この幅 [m] に絞る。先頭から順に試す。'
-            '負は絞らない (既定 {})。'
-            .format(' '.join(str(m) for m in DEFAULT_BASE_X_STANDING_MARGINS)))
-    parser.add_argument(
-        '--front-offset-weight', type=float,
-        default=DEFAULT_FRONT_OFFSET_WEIGHT,
-        help='候補のコストに足す、台車の人の正面方向へのずれ [m] の重み '
-            '(既定 {})。'.format(DEFAULT_FRONT_OFFSET_WEIGHT))
-    parser.add_argument(
-        '--facing-yaw-weight', type=float,
-        default=DEFAULT_FACING_YAW_WEIGHT,
-        help='候補のコストに足す、台車の向きのずれ [rad] の重み (既定 {})。'
-            .format(DEFAULT_FACING_YAW_WEIGHT))
-    # 以下は tools/grid_search_collision_ik.py でパラメータを振るためのもの。
-    parser.add_argument(
-        '--collision-ik-stop', type=int, default=DEFAULT_COLLISION_IK_STOP,
-        help='干渉回避付きバッチ IK の反復回数 (既定 {})。'.format(
-            DEFAULT_COLLISION_IK_STOP))
-    parser.add_argument(
-        '--collision-ik-joint-limit-margin-ratio', type=float,
-        default=DEFAULT_COLLISION_IK_JOINT_LIMIT_MARGIN_RATIO,
-        help='干渉回避付きバッチ IK だけ関節可動域を上下とも全域幅のこの比率'
-            'だけ狭める (既定 {})。'.format(
-                DEFAULT_COLLISION_IK_JOINT_LIMIT_MARGIN_RATIO))
-    parser.add_argument(
-        '--collision-weight', type=float, default=DEFAULT_COLLISION_WEIGHT,
-        help='バッチ IK の人体との干渉ペナルティの重み (既定 {})。'.format(
-            DEFAULT_COLLISION_WEIGHT))
-    parser.add_argument(
-        '--collision-margin', type=float, default=DEFAULT_COLLISION_MARGIN,
-        help='バッチ IK の人体との干渉ペナルティが効き始める距離 [m] '
-            '(既定 {})。'.format(DEFAULT_COLLISION_MARGIN))
-    parser.add_argument(
-        '--self-collision-weight', type=float, default=None,
-        help='バッチ IK の自己干渉ペナルティの重み (既定は '
-            '--collision-weight と同じ)。')
-    parser.add_argument(
-        '--self-collision-margin', type=float,
-        default=DEFAULT_SELF_COLLISION_MARGIN,
-        help='バッチ IK の自己干渉ペナルティが効き始める距離 [m] (既定 {})。'
-            .format(DEFAULT_SELF_COLLISION_MARGIN))
-    parser.add_argument(
-        '--turn-candidates', type=int, default=None,
-        help='バッチに載せる向きの候補数 (turn_candidates_deg の先頭から、'
-            '既定は全部の {})。'.format(NUM_TURN_CANDIDATES))
-    parser.add_argument(
-        '--plan-time-limit', type=float, default=PLAN_TIME_LIMIT,
-        help='1 人の計画全体 (IK -> 軌道計画 -> 横並び移動) の時間の上限 '
-             '[秒] (実機ノードと同じ、既定 {})。IK はこの時間を過ぎたら次の '
-             'x の窓を解かない。0 以下なら上限なし。'.format(PLAN_TIME_LIMIT))
-    parser.add_argument(
-        '--base-y-half-range', type=float, default=BASE_Y_MOVABLE_HALF_RANGE,
-        help='台車の y の可動域の半幅 [m] (既定 {})。'.format(
-            BASE_Y_MOVABLE_HALF_RANGE))
-    parser.add_argument(
-        '--post-process-ik-stop', type=int,
-        default=DEFAULT_POST_PROCESS_IK_STOP,
-        help='後処理 IK (押し込み・視線) の反復回数の上限 (既定 {})。'.format(
-            DEFAULT_POST_PROCESS_IK_STOP))
-    parser.add_argument(
-        '--post-process-thre', type=float,
-        default=DEFAULT_POST_PROCESS_IK_THRE,
-        help='後処理 IK の腕の位置の収束閾値 [m] (既定 {})。'.format(
-            DEFAULT_POST_PROCESS_IK_THRE))
-    parser.add_argument(
-        '--post-process-rthre', type=float,
-        default=math.degrees(DEFAULT_POST_PROCESS_IK_RTHRE),
-        help='後処理 IK の腕の姿勢の収束閾値 [deg] (既定 {:.1f})。'.format(
-            math.degrees(DEFAULT_POST_PROCESS_IK_RTHRE)))
-    parser.add_argument(
-        '--press-in-advance', type=float, default=PRESS_IN_ADVANCE,
-        help='押し込みの最終目標を掌の位置からさらにロボットの指先方向へ進める '
-            '距離 [m]。hover は変わらない (既定 {})。'.format(PRESS_IN_ADVANCE))
-    parser.add_argument(
-        '--bow-weight', type=float, default=BOW_WEIGHT,
-        help='hover の腰の前傾 [rad] の二乗を候補のコストに足す重み '
-            '(0 で無効、既定 {})。'.format(BOW_WEIGHT))
-    parser.add_argument(
-        '--press-in-leg-rise', choices=PRESS_IN_LEG_RISE_MODES,
-        default=PRESS_IN_LEG_RISE,
-        help='押し込みで腰を上げるか (strict: 脚を腰が高く'
-            'なる側へ動かさない、fallback: 解けないときだけ制限なし、'
-            '既定 {})。'.format(PRESS_IN_LEG_RISE))
-    parser.add_argument(
-        '--leg-low-margin', type=float, default=None,
-        help='足首の上限・膝の下限 (腰が低くなる側) を全域幅のこの割合だけ'
-            '狭める (既定 {})。'.format(LEG_LOW_SIDE_MARGIN_RATIO))
-    parser.add_argument(
-        '--leg-rise-allow', type=float, default=None,
-        help='strict のとき、押し込みで腰が上がってよい量の目安 [m] (足首・'
-            '膝の下限・上限の余裕を 2 倍の [rad] にする。既定 {})。'.format(
-                LEG_RISE_ALLOW))
-    parser.add_argument(
-        '--torso-surface-offset', type=float, default=0.0,
-        help='干渉判定用に体幹の関節をカメラから離れる水平方向へずらす距離 '
-            '[m]。実カメラの骨格では {} を指定する (既定 0)。'.format(
-                DEFAULT_TORSO_SURFACE_OFFSET))
     args = parser.parse_args()
-    PRESS_IN_ADVANCE = args.press_in_advance
-    BOW_WEIGHT = args.bow_weight
-    PRESS_IN_LEG_RISE = args.press_in_leg_rise
-    if args.leg_rise_allow is not None:
-        LEG_RISE_PIN_TOLERANCE = 2.0 * args.leg_rise_allow
-    if args.leg_low_margin is not None:
-        LEG_LOW_SIDE_MARGIN_RATIO = args.leg_low_margin
 
     files = iter_palm_files(args.input_dir)
     if not files:
@@ -4418,34 +4229,28 @@ def main():
               '・人体との干渉の両方) を無効にして IK を解きます。'.format(
                   args.collision_pairs))
 
-    base_limits = [DEFAULT_BASE_X_RANGE,
-                   (-args.base_y_half_range, args.base_y_half_range),
+    base_limits = [DEFAULT_BASE_X_RANGE, DEFAULT_BASE_Y_RANGE,
                    DEFAULT_BASE_YAW_RANGE]
 
     # 人物ごとに変わらない solve_person_ik の引数 (warmup と共通)。
     ik_kwargs = dict(
-        attempts_per_pose=args.attempts_per_pose,
-        collision_weight=args.collision_weight,
-        collision_margin=args.collision_margin,
+        attempts_per_pose=DEFAULT_ATTEMPTS_PER_POSE,
+        collision_weight=DEFAULT_COLLISION_WEIGHT,
+        collision_margin=DEFAULT_COLLISION_MARGIN,
         self_collision=(collision_pairs is not None),
         collision_pairs=collision_pairs,
-        self_collision_weight=args.self_collision_weight,
-        self_collision_margin=args.self_collision_margin,
-        collision_ik_stop=args.collision_ik_stop,
+        self_collision_margin=DEFAULT_SELF_COLLISION_MARGIN,
+        collision_ik_stop=DEFAULT_COLLISION_IK_STOP,
         collision_ik_thre=DEFAULT_COLLISION_IK_THRE,
         collision_ik_rthre=DEFAULT_COLLISION_IK_RTHRE,
         collision_joint_limit_margin_ratio=(
-            args.collision_ik_joint_limit_margin_ratio),
+            DEFAULT_COLLISION_IK_JOINT_LIMIT_MARGIN_RATIO),
         verification_pairs=verification_pairs,
         collision_verify_tolerance=DEFAULT_COLLISION_VERIFY_TOLERANCE,
-        post_process_ik_stop=args.post_process_ik_stop,
-        post_process_thre=args.post_process_thre,
-        post_process_rthre=math.radians(args.post_process_rthre),
-        post_process_max_candidates=(
-            args.post_process_max_candidates
-            if args.post_process_max_candidates
-            and args.post_process_max_candidates > 0 else None),
-        n_turn_candidates=args.turn_candidates,
+        post_process_ik_stop=DEFAULT_POST_PROCESS_IK_STOP,
+        post_process_thre=DEFAULT_POST_PROCESS_IK_THRE,
+        post_process_rthre=DEFAULT_POST_PROCESS_IK_RTHRE,
+        post_process_max_candidates=DEFAULT_POST_PROCESS_MAX_CANDIDATES,
         hover_human_clearance=DEFAULT_HOVER_HUMAN_CLEARANCE)
 
     # IK 対象が 1 人もいなければウォームアップしない。
@@ -4489,7 +4294,7 @@ def main():
                 joint_positions, offset)
             # 干渉判定用の骨格 (カメラは平行移動後 offset の位置)。
             collision_joints = shift_torso_joints_from_surface(
-                joint_positions, offset, args.torso_surface_offset)
+                joint_positions, offset, 0.0)  # 合成骨格は体幹をずらさない
             collision_obstacles = (
                 [] if collision_pairs is None
                 else human_body_obstacles(collision_joints))
@@ -4527,15 +4332,14 @@ def main():
         rots = palm_to_target_rots(palm, human_hand, robot_arm)
         # 計画全体の締め切り (実機ノードと同じ。軌道計画以降は
         # plan_handshake_motion.py が IK の時間を引いた残りで解く)。
-        deadline = (time.time() + args.plan_time_limit
-                    if args.plan_time_limit > 0 else None)
+        deadline = time.time() + PLAN_TIME_LIMIT
         (picked, collision_ik_time, candidate_selection_time,
          person_base_limits, x_margin) = solve_person_ik_side_by_side(
             robot, palm, human_hand, robot_arm, collision_obstacles,
             person_base_limits, standing_x,
-            x_margins=args.base_x_standing_margins,
-            front_offset_weight=args.front_offset_weight,
-            facing_yaw_weight=args.facing_yaw_weight,
+            x_margins=DEFAULT_BASE_X_STANDING_MARGINS,
+            front_offset_weight=DEFAULT_FRONT_OFFSET_WEIGHT,
+            facing_yaw_weight=DEFAULT_FACING_YAW_WEIGHT,
             joint_positions=collision_joints,
             placement_joint_positions=joint_positions, deadline=deadline,
             **ik_kwargs)
@@ -4552,15 +4356,6 @@ def main():
                 turn_index, angle_vector, base_pose,
                 person_base_limits, post_process_result, collision_ik_time,
                 candidate_selection_time, human_hand, palm)
-            if (args.final_correction_trials > 0
-                    and post_process_result is not None):
-                # 共有の np.random を進めないよう別の乱数で。
-                result['final_correction'] = simulate_final_correction(
-                    robot, robot_arm, result, palm, angle_vector, base_pose,
-                    args.final_correction_trials,
-                    args.final_correction_slip[0],
-                    math.radians(args.final_correction_slip[1]),
-                    np.random.RandomState(i))
         result['offered_hand'] = human_hand
         result['robot_arm'] = robot_arm
         result['base_x_standing_margin'] = x_margin

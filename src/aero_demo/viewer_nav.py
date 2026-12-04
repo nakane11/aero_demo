@@ -27,7 +27,10 @@ NOT_PRESSED = object()
 UNLABELED = object()
 
 
-def wait_for_client(viewer, timeout):
+CLIENT_WAIT_TIMEOUT = 30.0  # [秒] 接続を待つ 1 回あたりの時間
+
+
+def wait_for_client(viewer, timeout=CLIENT_WAIT_TIMEOUT):
     """viser に最低 1 つブラウザクライアントが接続するまで待つ."""
     print('viser のブラウザ画面が接続するまで待っています '
           '(タイムアウト {:.0f} 秒ごとに再度待機します)...'.format(timeout))

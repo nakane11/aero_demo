@@ -157,35 +157,6 @@ def summarize_handshakes(handshake_dir):
     )
 
 
-def summarize_final_corrections(handshake_dir):
-    """``final_correction`` を集計する (無ければ ``None``)。"""
-    times = []
-    reasons = {}
-    position_changes = []
-    planned_times = []
-    n_people = 0
-    for _, data in load_json_files(handshake_dir):
-        records = data.get('final_correction')
-        if not records:
-            continue
-        n_people += 1
-        planned_times.append(data['post_process']['compute_time'])
-        for record in records:
-            times.append(record['compute_time'])
-            reasons[record['reason']] = reasons.get(record['reason'], 0) + 1
-            position_changes.append(record['position_change'])
-    if not times:
-        return None
-    times_sorted = sorted(times)
-    return dict(
-        n_people=n_people, n_trials=len(times), reasons=reasons,
-        avg_time=sum(times) / len(times),
-        median_time=times_sorted[len(times_sorted) // 2],
-        max_time=times_sorted[-1],
-        avg_planned_time=sum(planned_times) / len(planned_times),
-        avg_position_change=sum(position_changes) / len(position_changes))
-
-
 def summarize_motions(motion_dir):
     """``plan_handshake_motion.py`` の出力 JSON (``planned`` のみ) を集計する。"""
     n_planned = n_verified = n_lead_in_verified = n_both_verified = 0
@@ -245,40 +216,8 @@ def main():
         '--force-optimize', action='store_true',
         help='plan_handshake_motion.py に --force-optimize を渡す。')
     parser.add_argument(
-        '--initial-base-pose', type=float, nargs=3, default=None,
-        metavar=('X', 'Y', 'YAW'),
-        help='plan_handshake_motion.py に渡す初期台車姿勢 (例: 5 0 3.14)。')
-    parser.add_argument(
-        '--approach-distance', type=float, default=None,
-        help='plan_handshake_motion.py に --approach-distance を渡す。')
-    parser.add_argument(
-        '--final-correction-trials', type=int, default=0,
-        help='solve_palm_ik.py に渡す、1 人あたりの最終補正の試行回数 '
-            '(既定 0 = 行わない)。')
-    parser.add_argument(
-        '--final-correction-slip', type=float, nargs=2, default=None,
-        metavar=('XY', 'YAW_DEG'),
-        help='solve_palm_ik.py に --final-correction-slip を渡す。')
-    parser.add_argument(
-        '--base-x-standing-margins', type=float, nargs='+', default=None,
-        help='solve_palm_ik.py に --base-x-standing-margins を渡す。')
-    parser.add_argument(
-        '--front-offset-weight', type=float, default=None,
-        help='solve_palm_ik.py に --front-offset-weight を渡す。')
-    parser.add_argument(
-        '--facing-yaw-weight', type=float, default=None,
-        help='solve_palm_ik.py に --facing-yaw-weight を渡す。')
-    parser.add_argument(
         '--side-by-side-transition', action='store_true',
         help='plan_handshake_motion.py に --side-by-side-transition を渡す。')
-    parser.add_argument(
-        '--solve-args', default='',
-        help='solve_palm_ik.py にそのまま渡す引数 (空白区切りの 1 文字列、'
-            '例: "--bow-weight 500 --press-in-leg-rise fallback")。')
-    parser.add_argument(
-        '--motion-args', default='',
-        help='plan_handshake_motion.py にそのまま渡す引数 (空白区切りの '
-            '1 文字列)。')
     args = parser.parse_args()
 
     base_dir = tempfile.mkdtemp(prefix='aero_demo_pipeline_', dir='/tmp')
@@ -325,20 +264,6 @@ def main():
     # 4. solve_palm_ik.py
     solve_args = ['--input-dir', palm_dir, '--output-dir', handshake_dir,
                   '--skeleton-dir', skeleton_dir]
-    if args.final_correction_trials > 0:
-        solve_args += ['--final-correction-trials',
-                       str(args.final_correction_trials)]
-        if args.final_correction_slip is not None:
-            solve_args += ['--final-correction-slip'] + [
-                str(v) for v in args.final_correction_slip]
-    if args.base_x_standing_margins is not None:
-        solve_args += ['--base-x-standing-margins'] + [
-            str(v) for v in args.base_x_standing_margins]
-    if args.front_offset_weight is not None:
-        solve_args += ['--front-offset-weight', str(args.front_offset_weight)]
-    if args.facing_yaw_weight is not None:
-        solve_args += ['--facing-yaw-weight', str(args.facing_yaw_weight)]
-    solve_args += args.solve_args.split()
 
     # warmup は入力に依存しないので solve_palm_ik.py と並行して先に起動し、
     # solve_done_path ができたら本処理に入る。
@@ -350,14 +275,8 @@ def main():
                       '--skeleton-dir', skeleton_dir]
         if args.force_optimize:
             motion_args.append('--force-optimize')
-        if args.initial_base_pose is not None:
-            motion_args += ['--initial-base-pose'] + [
-                str(v) for v in args.initial_base_pose]
-        if args.approach_distance is not None:
-            motion_args += ['--approach-distance', str(args.approach_distance)]
         if args.side_by_side_transition:
             motion_args.append('--side-by-side-transition')
-        motion_args += args.motion_args.split()
         print('[4.5/5] plan_handshake_motion.py を warmup のため '
               'solve_palm_ik.py と並行して先に起動します。')
         motion_step = BackgroundStep(
@@ -474,25 +393,6 @@ def main():
               .format(palm_time_per_person + summary['avg_total_ik_time']))
     print('  (IK 1/2段階目は warmup を含まない。1段階目が長い場合は人物ごとの '
           '再コンパイルを疑うこと: docs/jax_compilation_cache.md)')
-
-    if args.final_correction_trials > 0:
-        fc = summarize_final_corrections(handshake_dir)
-        print()
-        if fc is None:
-            print('=== 押し込み直前の最終補正 === 対象 (後処理まで解けた人物) '
-                  'がいませんでした。')
-        else:
-            print('=== 押し込み直前の最終補正 ({} 人 x {} 回 = {} 試行) ==='
-                  .format(fc['n_people'], args.final_correction_trials,
-                          fc['n_trials']))
-            print('  補正 IK の計算時間: 平均 {:.3f} 秒 / 中央値 {:.3f} 秒 / '
-                  '最大 {:.3f} 秒 (計画時の押し込み IK は平均 {:.3f} 秒)'
-                  .format(fc['avg_time'], fc['median_time'], fc['max_time'],
-                          fc['avg_planned_time']))
-            print('  結果の内訳: {} (押し込み目標の変化 平均 {:.1f}mm)'.format(
-                ', '.join('{}={}'.format(k, v)
-                          for k, v in sorted(fc['reasons'].items())),
-                fc['avg_position_change'] * 1e3))
 
     # 5. view_handshake_poses.py / view_handshake_motion.py (--viewer 時のみ)
     if args.viewer:

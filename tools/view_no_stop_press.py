@@ -349,13 +349,12 @@ class App(object):
             os.path.join(self.dir, sub, '*.json')))
             for sub in ('skeletons', 'handshakes', 'motions', 'palms')]
         self.names = sorted(set.intersection(*names))
-        node_args = rcpt.build_arg_parser().parse_args([])
-        self.planner = rcpt.HandshakePlanner(node_args)
+        self.planner = rcpt.HandshakePlanner()
         if args.replan:
             print('[view] 計画し直すための準備 (warmup) をしています...')
             self.planner.warmup()
         spik.attach_camera_optical_coords(self.planner.robot)
-        args.torso_surface_offset = node_args.torso_surface_offset
+        args.torso_surface_offset = spik.DEFAULT_TORSO_SURFACE_OFFSET
         self.robot = load_aero(use_hand=True)
         self.viewer = ViserViewer(draw_grid=True)
         gui = self.viewer._server.gui

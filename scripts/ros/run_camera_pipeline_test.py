@@ -82,14 +82,14 @@ from aero_demo.handshake_stages import (  # noqa: E402
     STAGE_PRESS_IN, STAGE_PRESS_REFINE, STAGE_RELEASE_BACK, STAGE_RESULT,
     STAGE_SPIRAL,
     STAGE_STARTING, STAGE_TRANSITION, STAGE_TRANSITION_WAIT,
-    STAGE_WALK_FORWARD, numbered_title)
+    STAGE_WALK_FORWARD, TRANSITION_MIN_SEGMENT_TIME, numbered_title)
 from aero_demo import in_motion_correction  # noqa: E402
 from aero_demo import json_io  # noqa: E402
 from aero_demo import palm_plane_view  # noqa: E402
 from aero_demo import skeleton_drawing  # noqa: E402
 from aero_demo import viewer_nav  # noqa: E402
 from aero_demo.people_pose_estimator import (  # noqa: E402
-    CameraIntrinsics, PeoplePoseEstimator)
+    FAR_MASK_DEPTH, CameraIntrinsics, PeoplePoseEstimator)
 from aero_demo.people_pose_types import INDEX2LIMBNAME  # noqa: E402
 from aero_demo import remote_perception  # noqa: E402
 from aero_demo import scan_matching  # noqa: E402
@@ -235,7 +235,34 @@ HEAD_TRACK_RESEED_DEG = 45.0
 # これ以上離れた検出は追従の目標に使わない。
 HEAD_TRACK_MAX_DZ = 0.15  # [m]
 HEAD_TRACK_MAX_DXY = 0.30  # [m]
+
+# トピック・フレーム。
+COLOR_TOPIC = '/camera/color/image_raw/decompressed'
+DEPTH_TOPIC = '/camera/depth/image_raw/decompressed'
+CAMERA_INFO_TOPIC = '/camera/color/camera_info'
+JOINT_STATES_TOPIC = '/joint_states'  # 画面のロボットを実機の姿勢で出す関節角
+SCAN_TOPIC = '/scan'
 ODOM_FRAME = 'odom'
+BASE_FRAME = 'base_link'
+# 視線 IK のカメラ光軸のフレーム (TF が引けなければ既定値)。
+CAMERA_OPTICAL_FRAME = 'camera_color_optical_frame'
+ROBOT_HAND_FRAME = 'r_eef_grasp_link'  # 差し出し手の判定の基準にする手先
+TF_CACHE_TIME = 30.0  # [秒] tf2 バッファの保持時間 (マシン間の時計ずれ対策)
+
+# 差し出し手の判定 (実カメラ)。スコアの閾値 (合成骨格は epp.OFFER_SCORE_MIN) と、
+# 人物からロボット手先までの距離の上限 [m]。
+OFFER_SCORE_MIN = 0.65
+MAX_PERSON_DISTANCE = 3.0
+# 複数人の見張りの PoseLandmarker のモデル (無ければ見張りなし、1 人前提)。
+MULTI_PERSON_MODEL = '~/.mediapipe/models/pose_landmarker_lite.task'
+# 見張りの候補スコア (0〜1) が MULTI_PERSON_SWITCH_SCORE 以上で、今見ている人より
+# MULTI_PERSON_SWITCH_MARGIN 高い状態が MULTI_PERSON_SWITCH_HOLD 秒続いたら切り替える。
+MULTI_PERSON_SWITCH_SCORE = 0.5
+MULTI_PERSON_SWITCH_MARGIN = 0.25
+MULTI_PERSON_SWITCH_HOLD = 0.1  # [秒]
+
+GRASP_CAPTURE_DURATION = 3.0  # [秒] 押し込み後にカメラ画像を保存する時間
+SIDE_BY_SIDE_DELAY = 4.0  # [秒] 押し込み終了から横並び移動を始めるまで
 
 # 実機再生時の区間の時間・速度上限 (表示ツールのシミュレーション表示と共有)。
 MIN_SEGMENT_TIME = execution_timing.MIN_SEGMENT_TIME
@@ -568,16 +595,6 @@ def pre_move_goal(palm_position, human_xy):
                            max_distance=max_distance)
 
 
-def apply_base_max_vel(max_vel, max_angvel=None):
-    """台車の並進・回転の速度上限 (``--base-max-vel``・``--base-max-angvel``)
-    を、区間の時間の計算 (``execution_timing``) と接近中のずらしの上限に
-    反映する。"""
-    global BASE_MAX_VEL
-    BASE_MAX_VEL = float(max_vel)
-    execution_timing.BASE_MAX_VEL = float(max_vel)
-    if max_angvel is not None:
-        execution_timing.BASE_MAX_ANGVEL = float(max_angvel)
-
 
 def collision_pairs_text(colliding):
     """指先まで含めた事後検証であることを示す見出しを付けた干渉ペア表示。"""
@@ -857,14 +874,12 @@ def _palm_seed(palm):
     return zlib.crc32((np.round(np.asarray(values, dtype=np.float64), 4) + 0.0).tobytes())
 
 
-def _optimizer_warmup_child(args):
+def _optimizer_warmup_child():
     """軌道最適化の準備を行う別プロセスの本体 (spawn)。JAX の永続キャッシュへ
     書くだけでよい。GIL 回避のため別プロセス。"""
-    args = copy.copy(args)
-    args.side_by_side_approach = 'sync'  # 寄せ用の別モデルは作らない
     import qprof
     qprof.install()  # MFIX_QPROF のときだけ (無ければ何もしない)
-    planner = HandshakePlanner(args)
+    planner = HandshakePlanner(side_by_side_approach='sync')
     phm.arms_down_angles(planner.robot, planner.robot.joint_list)
     planner.warmup(batch_ik=False, hover_pose_cache=True, child=True)
     qprof.dump()  # multiprocessing の子は atexit を通らない
@@ -873,13 +888,9 @@ def _optimizer_warmup_child(args):
 # 軌道最適化の準備の子プロセスは hover の IK を解かず、前の起動で同じ子が解いた押し込み
 # 姿勢 (handshake) をファイルから読む。軌道最適化の形は姿勢に依らないので、姿勢は
 # 永続キャッシュを温めるための入力にすぎない。鍵 (scripts と src/aero_demo のコード・
-# jax/jaxlib/skrobot の版と skrobot のコード・装置・hover に効く引数) が変わったら
+# 干渉ペア・jax/jaxlib/skrobot の版と skrobot のコード・装置) が変わったら
 # 解き直して保存する。
-_WARMUP_POSE_ARGS = ('attempts_per_pose', 'base_x_range', 'base_y_range',
-                     'base_yaw_range', 'max_iterations', 'n_waypoints')
-
-
-def _warmup_pose_path(args, robot_arm):
+def _warmup_pose_path(robot_arm):
     """子プロセスの warmup の押し込み姿勢のファイル (鍵が名前)。永続キャッシュの
     場所が決まっていなければ None。"""
     cache_dir = os.environ.get('JAX_COMPILATION_CACHE_DIR')
@@ -901,15 +912,14 @@ def _warmup_pose_path(args, robot_arm):
             digest.update(os.path.relpath(path, root).encode())
             with open(path, 'rb') as f:
                 digest.update(hashlib.sha256(f.read()).digest())
-    if os.path.exists(args.collision_pairs):
-        with open(args.collision_pairs, 'rb') as f:
+    if os.path.exists(phm.DEFAULT_COLLISION_PAIRS_PATH):
+        with open(phm.DEFAULT_COLLISION_PAIRS_PATH, 'rb') as f:
             digest.update(hashlib.sha256(f.read()).digest())
     digest.update(json.dumps(dict(
         arm=robot_arm,
         versions=dict(jax=jax.__version__, jaxlib=jaxlib.__version__,
                       skrobot=getattr(skrobot, '__version__', None)),
-        platform=jax.default_backend(),
-        args={name: getattr(args, name, None) for name in _WARMUP_POSE_ARGS}),
+        platform=jax.default_backend()),
         sort_keys=True, default=str).encode())
     base = os.path.abspath(cache_dir).rstrip(os.sep)
     return os.path.join(base + '_warmup_pose', digest.hexdigest() + '.pkl')
@@ -982,7 +992,7 @@ def _resolve_transition(robot, planner, job, stop):
         sbs._STOP.event = None
 
 
-def _transition_worker_main(args, conn, stop):
+def _transition_worker_main(conn, stop):
     """裏の計画 (横並び移動の寄せ ``refine_transition``) を解く別プロセスの
     本体 (spawn)。実機ノードのスレッドで解くと GIL の取り合いで 2〜3 倍
     遅くなるため。
@@ -995,9 +1005,8 @@ def _transition_worker_main(args, conn, stop):
     ('error', job_id, 説明)。``stop`` (multiprocessing.Event) が立つと今の
     計算を打ち切る (次の job で下ろす)。
     """
-    args = copy.copy(args)
-    args.side_by_side_approach = 'sync'  # 寄せ用の別モデルは作らず robot を使う
-    planner = HandshakePlanner(args)
+    # 寄せ用の別モデルは作らず robot を使う。
+    planner = HandshakePlanner(side_by_side_approach='sync')
     robot = planner.robot
     spik.attach_camera_optical_coords(robot)
     phm.arms_down_angles(robot, robot.joint_list)
@@ -1069,12 +1078,12 @@ class TransitionWorker(object):
     """``_transition_worker_main`` の別プロセスを持ち、計画を頼んで待つ。
     1 度に動く計算は 1 つ (後から頼んだものは前のものが終わるまで待つ)。"""
 
-    def __init__(self, args):
+    def __init__(self):
         context = multiprocessing.get_context('spawn')
         self._conn, child = context.Pipe()
         self._stop = context.Event()
         self._process = context.Process(
-            target=_transition_worker_main, args=(args, child, self._stop),
+            target=_transition_worker_main, args=(child, self._stop),
             name='transition-worker', daemon=True)
         self._process.start()
         child.close()
@@ -1189,8 +1198,10 @@ class HandshakePlanner(object):
     # ウォームアップ中だけ固定する numpy の乱数シード。
     _WARMUP_SEED = 0
 
-    def __init__(self, args):
-        self.args = args
+    def __init__(self, side_by_side_approach='background'):
+        # 横並び後の寄せの計画: 'background' (動かす前に横並びまでの解を確保し、
+        # 寄せは動作中に裏で解く) か 'sync' (全部動かす前に解く。別プロセスの子)。
+        self.side_by_side_approach = side_by_side_approach
         # plan の各計算の開始時に説明文で呼ぶ (画面の状態表示用) or None。
         self.on_stage = None
         self.robot, self.verification_pairs = self._build_robot_and_pairs()
@@ -1198,20 +1209,21 @@ class HandshakePlanner(object):
         self._fk_robot()  # 計画の途中で作ると時間の上限に響くので先に作る
         # JIT キャッシュのためノードの寿命で使い回す。
         self._real_solver = create_solver(
-            'jaxls', max_iterations=args.max_iterations, verbose=False)
+            'jaxls', max_iterations=phm.DEFAULT_MAX_ITERATIONS, verbose=False)
         self.solver = _DeferredSolver(self._real_solver)
+        pairs_path = phm.DEFAULT_COLLISION_PAIRS_PATH
         self.collision_pairs = None
-        if os.path.exists(args.collision_pairs):
+        if os.path.exists(pairs_path):
             self.collision_pairs = spik.load_collision_pairs(
-                args.collision_pairs, self.robot)
+                pairs_path, self.robot)
             log_debug('[collision-pairs] {} 組を読み込みました。'.format(
                 len(self.collision_pairs)))
         else:
             print('[collision-pairs] {} が見つからないため、干渉回避なしで '
-                  '解きます。'.format(args.collision_pairs))
-        self.base_limits = [tuple(args.base_x_range),
-                            tuple(args.base_y_range),
-                            tuple(args.base_yaw_range)]
+                  '解きます。'.format(pairs_path))
+        self.base_limits = [tuple(spik.DEFAULT_BASE_X_RANGE),
+                            tuple(spik.DEFAULT_BASE_Y_RANGE),
+                            tuple(spik.DEFAULT_BASE_YAW_RANGE)]
         # 裏の計画を解く別プロセス (start_worker で始める、None ならスレッド)。
         self.worker = None
         # 寄せ用の別モデル (IK で姿勢を書き換えるので共有できない)。別プロセス
@@ -1222,15 +1234,7 @@ class HandshakePlanner(object):
                 self._build_robot_and_pairs()
             self.refine_collision_pairs = (
                 None if self.collision_pairs is None
-                else spik.load_collision_pairs(args.collision_pairs,
-                                               self.refine_robot))
-
-    @property
-    def side_by_side_approach(self):
-        """横並び後の寄せの計画: 'background' (動かす前に横並びまでの解を確保し、
-        寄せは動作中に裏で解く) か 'sync' (全部動かす前に解く。別プロセスの
-        子は args に 'sync' を入れる)。"""
-        return getattr(self.args, 'side_by_side_approach', 'background')
+                else spik.load_collision_pairs(pairs_path, self.refine_robot))
 
     def start_worker(self):
         """裏の計画 (寄せ) を解く別プロセスを始める
@@ -1238,7 +1242,7 @@ class HandshakePlanner(object):
         より前に呼ぶ (横並び移動のバッチ IK の準備を別プロセスへ頼むため)。"""
         if self.side_by_side_approach != 'background':
             return
-        self.worker = TransitionWorker(self.args)
+        self.worker = TransitionWorker()
         print('[transition] 裏の計画 (寄せ) を別プロセスで解きます。')
 
     def _worker_ok(self):
@@ -1312,12 +1316,13 @@ class HandshakePlanner(object):
         handshake['joint_angle_vector'] = angles
 
     def _optimizer_warmup_job(self, robot, pairs, robot_arm, label, handshake,
-                              human_xy, motion_args, solver):
-        """軌道最適化の準備 1 件 (``plan`` と同じ引数で ``plan_person_motion`` を解く)。"""
+                              human_xy, solver):
+        """軌道最適化の準備 1 件 (``plan`` と同じ引数で ``plan_person_motion``
+        を、線形補間が通っても最適化まで解く)。"""
         t0 = time.time()
         phm.plan_person_motion(
-            robot, robot_arm, handshake, {}, human_xy, motion_args, pairs,
-            solver)
+            robot, robot_arm, handshake, {}, human_xy, pairs, solver,
+            force_optimize=True)
         log_debug('[warmup] {}腕: 軌道最適化 {:.1f} 秒'.format(
             label, time.time() - t0))
 
@@ -1325,7 +1330,7 @@ class HandshakePlanner(object):
         """軌道最適化の準備を別プロセスで始め、終わったら ``self.solver`` の待ちを
         解く監視スレッドを立てる (失敗でも解く)。"""
         process = multiprocessing.get_context('spawn').Process(
-            target=_optimizer_warmup_child, args=(self.args,),
+            target=_optimizer_warmup_child,
             name='optimizer-warmup', daemon=True)
         self.solver.set_pending()
         t0 = time.time()
@@ -1349,7 +1354,6 @@ class HandshakePlanner(object):
     def _warmup_body(self, background_optimizer=False, batch_ik=True,
                      hover_pose_cache=False, child=False):
         """``warmup`` の本体 (乱数固定は呼び出し側が行う)。"""
-        args = self.args
         hover_pose_cache = hover_pose_cache and not batch_ik
         print('[warmup] 左右の腕の IK・軌道最適化トレースを事前に実行して '
               'います (数秒~数十秒かかります)...')
@@ -1361,16 +1365,12 @@ class HandshakePlanner(object):
             [] if self.collision_pairs is None
             else spik.human_body_obstacles({}))
         warmup_human_xy = np.array([spik.HUMAN_FRONT_DISTANCE, 0.0])
-        motion_args = copy.copy(args)
-        motion_args.collision_verify_tolerance = \
-            phm.DEFAULT_MOTION_COLLISION_VERIFY_TOLERANCE
-        motion_args.force_optimize = True
         robot_arm_to_hand = {arm: hand
                              for hand, arm in spik.DEFAULT_ROBOT_ARM.items()}
         for robot_arm, label in (('l', '左'), ('r', '右')):
             hand = robot_arm_to_hand[robot_arm]
             t0 = time.time()
-            pose_path = (_warmup_pose_path(args, robot_arm)
+            pose_path = (_warmup_pose_path(robot_arm)
                          if hover_pose_cache else None)
             handshake = _load_warmup_pose(pose_path) if pose_path else None
             if handshake is not None:
@@ -1384,7 +1384,7 @@ class HandshakePlanner(object):
                 picked, _, _ = spik.solve_person_ik(
                     self.robot, self._WARMUP_PALM, hand, robot_arm,
                     collision_obstacles,
-                    attempts_per_pose=args.attempts_per_pose,
+                    attempts_per_pose=spik.DEFAULT_ATTEMPTS_PER_POSE,
                     base_limits=self.base_limits,
                     self_collision=self.collision_pairs is not None,
                     collision_pairs=self.collision_pairs,
@@ -1410,8 +1410,7 @@ class HandshakePlanner(object):
             if not background_optimizer:
                 self._optimizer_warmup_job(
                     self.robot, self.motion_verification_pairs, robot_arm,
-                    label, handshake, warmup_human_xy, motion_args,
-                    self.solver)
+                    label, handshake, warmup_human_xy, self.solver)
             if batch_ik:
                 # 横並び移動のバッチ IK (回転の拘束が違い別にコンパイルされる)。
                 t0 = time.time()
@@ -1467,19 +1466,17 @@ class HandshakePlanner(object):
         戻り値は dict(``result`` (base_link 系の IK 結果)、``motion`` (軌道。
         押し込み姿勢が解けなければ None)、``robot_arm``)。
         """
-        args = self.args
         robot_arm = spik.DEFAULT_ROBOT_ARM[offered_hand]
         palm = palms[offered_hand]
         plan_t0 = time.time()
         if getattr(self, '_initial_state', None) is not None:
             # 前の試行の角度・リンクの座標の丸めの履歴を持ち越さない。
             spik.restore_robot_state(self.robot, self._initial_state)
-        time_limit = getattr(args, 'plan_time_limit', PLAN_TIME_LIMIT)
-        deadline = (plan_t0 + time_limit
-                    if time_limit is not None and time_limit > 0 else None)
+        time_limit = PLAN_TIME_LIMIT
+        deadline = plan_t0 + time_limit
 
         def out_of_time(stage):
-            if deadline is None or time.time() < deadline:
+            if time.time() < deadline:
                 return False
             print('[plan] 試行{}: 計画の時間の上限 ({:.1f} 秒) を過ぎたため、'
                   '{}をしません。'.format(attempt, time_limit, stage))
@@ -1500,7 +1497,7 @@ class HandshakePlanner(object):
         translated_palm = spik.translate_palm(palm, offset)
         # 干渉判定だけは体幹を奥へずらした骨格を使う (関節は体表面の点)。
         collision_joints = spik.shift_torso_joints_from_surface(
-            translated_joints, offset, args.torso_surface_offset)
+            translated_joints, offset, spik.DEFAULT_TORSO_SURFACE_OFFSET)
         collision_obstacles = (
             [] if self.collision_pairs is None
             else spik.human_body_obstacles(collision_joints))
@@ -1550,10 +1547,10 @@ class HandshakePlanner(object):
                 spik.solve_person_ik_side_by_side(
                     self.robot, translated_palm, offered_hand, robot_arm,
                     collision_obstacles, base_limits_in, standing_x,
-                    x_margins=args.base_x_standing_margins,
-                    front_offset_weight=args.front_offset_weight,
-                    facing_yaw_weight=args.facing_yaw_weight,
-                    attempts_per_pose=args.attempts_per_pose,
+                    x_margins=spik.DEFAULT_BASE_X_STANDING_MARGINS,
+                    front_offset_weight=spik.DEFAULT_FRONT_OFFSET_WEIGHT,
+                    facing_yaw_weight=spik.DEFAULT_FACING_YAW_WEIGHT,
+                    attempts_per_pose=spik.DEFAULT_ATTEMPTS_PER_POSE,
                     self_collision=self.collision_pairs is not None,
                     collision_pairs=self.collision_pairs,
                     joint_positions=collision_joints,
@@ -1600,9 +1597,6 @@ class HandshakePlanner(object):
                 # 実行しない。
                 mark_timed_out(result, '軌道計画の前')
             elif result['solved']:
-                motion_args = copy.copy(args)
-                motion_args.collision_verify_tolerance = \
-                    phm.DEFAULT_MOTION_COLLISION_VERIFY_TOLERANCE
                 initial_base_pose = np.array([offset[0], offset[1], 0.0])
                 if start_base_pose is not None:
                     initial_base_pose = initial_base_pose + np.asarray(
@@ -1610,7 +1604,7 @@ class HandshakePlanner(object):
                 self._stage(STAGE_PLAN_APPROACH)
                 motion = phm.plan_person_motion(
                     self.robot, robot_arm, result, collision_joints, human_xy,
-                    motion_args, self.motion_verification_pairs, self.solver,
+                    self.motion_verification_pairs, self.solver,
                     initial_base_pose=initial_base_pose, deadline=deadline)
                 log_debug_event(dict(
                     event='motion', person=attempt,
@@ -1891,35 +1885,29 @@ class HandshakePipelineNode(object):
 
     def __init__(self, args):
         self.args = args
-        # マシン間の時計ずれで TF が引けないとき用に保持時間を延ばせる。
+        # --no-save-images (知らない人の試行) と、カメラ画像が PC に届かない
+        # --remote-perception のときは画像を保存しない (検出結果は ~detections と
+        # record.json に残す)。--remote-perception のときは /scan もロボットが
+        # 絞って出し直したものを受ける。
+        self._save_images = args.save_images and not args.remote_perception
+        self._scan_topic = (args.remote_perception.rstrip('/') + '/scan'
+                            if args.remote_perception else SCAN_TOPIC)
         self.tf_buffer = tf2_ros.Buffer(
-            cache_time=rospy.Duration(args.tf_cache_time))
+            cache_time=rospy.Duration(TF_CACHE_TIME))
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
 
         if args.remote_perception:
             # 骨格・手の検出はロボット (robot_perception_node.py) で行う。
             self.pose_estimator = RemotePoseEstimator()
         else:
-            self.pose_estimator = PeoplePoseEstimator(
-                use_hand=True,
-                min_detection_confidence=args.min_detection_confidence,
-                min_tracking_confidence=args.min_tracking_confidence,
-                min_visibility=args.min_visibility,
-                min_joints=args.min_joints,
-                max_z_diff=args.max_z_diff,
-                min_body_size=args.min_body_size,
-                max_body_size=args.max_body_size,
-                max_limb_length=args.max_limb_length,
-                max_hand_segment_length=args.max_hand_segment_length,
-                max_hand_reach=args.max_hand_reach,
-                depth_patch_size=args.depth_patch_size)
+            self.pose_estimator = PeoplePoseEstimator(use_hand=True)
             self.pose_estimator.estimate_hands_3d(
                 np.zeros((240, 320, 3), dtype=np.uint8),
                 np.zeros((240, 320), dtype=np.float32),
                 CameraIntrinsics(fx=300.0, fy=300.0, cx=160.0, cy=120.0))
 
         # IK・軌道計画 (IK は指なし、画面は指ありの display_robot)。
-        self.planner = HandshakePlanner(args)
+        self.planner = HandshakePlanner()
         self.robot = self.planner.robot
         # 計画用ロボットの可動域 (IK が一時的に狭める前の値、実行時に使う)。
         self._planning_limits = {
@@ -1946,24 +1934,19 @@ class HandshakePipelineNode(object):
         log_debug('[robot-hand-position] {} (base_link)'.format(
             self.robot_position.tolist()))
 
-        max_distance = (None if args.max_person_distance <= 0
-                        else args.max_person_distance)
         self.offered_hand_selector = epp.OfferedHandSelector(
             robot_position=self.robot_position,
-            score_min=args.offer_score_min,
-            max_distance=max_distance,
+            score_min=OFFER_SCORE_MIN,
+            max_distance=MAX_PERSON_DISTANCE,
             fast_stillness_window=OFFER_FAST_STILLNESS_WINDOW,
             fast_stillness_score=OFFER_FAST_STILLNESS_SCORE)
         self.palm_estimator = epp.PalmPoseEstimator(self.offered_hand_selector)
 
-        self._joint_smoother = skeleton_filters.OneEuroFilter(
-            mincutoff=args.joint_smoothing_mincutoff,
-            beta=args.joint_smoothing_beta,
-            dcutoff=args.joint_smoothing_dcutoff)
+        self._joint_smoother = skeleton_filters.OneEuroFilter()
 
         self._lock = threading.Lock()
         self._far_mask_warned = False
-        self._start_multi_person_watcher(args)
+        self._start_multi_person_watcher()
         # viewer の add/delete/redraw は直列化する (別スレッド同時呼びで落ちる。
         # self._lock 保持中にも呼ぶので別 lock)。
         self._viewer_lock = threading.Lock()
@@ -2117,7 +2100,7 @@ class HandshakePipelineNode(object):
 
         # ARMED 中の首の動き用に、視線 IK で首だけ動かすモデルを別に持つ。
         self._gaze_robot = None
-        if self.ri is not None and args.head_tracking:
+        if self.ri is not None:
             self._gaze_robot = Aero(use_hand=False)
             spik.restrict_neck_range(self._gaze_robot)
             name_to_initial_angle = dict(zip(
@@ -2154,15 +2137,13 @@ class HandshakePipelineNode(object):
                     and self.speech['sound_action'] == 'robotsound_jp'):
                 _check_voicevox_engine(args.voicevox_url)
         self.offer_advisor = None
-        if args.speech_advice:
-            try:
-                self.offer_advisor = hand_offer_advice.OfferAdvisor(
-                    hand_offer_advice.DEFAULT_TABLE_PATH,
-                    lang=args.speech_lang)
-            except Exception as exc:  # noqa: BLE001
-                print('[advice] 手の出し方の表 ({}) を読めないため、IK 失敗時'
-                      'に出し方を助言しません ({})。'.format(
-                          hand_offer_advice.DEFAULT_TABLE_PATH, exc))
+        try:
+            self.offer_advisor = hand_offer_advice.OfferAdvisor(
+                hand_offer_advice.DEFAULT_TABLE_PATH, lang=args.speech_lang)
+        except Exception as exc:  # noqa: BLE001
+            print('[advice] 手の出し方の表 ({}) を読めないため、IK 失敗時'
+                  'に出し方を助言しません ({})。'.format(
+                      hand_offer_advice.DEFAULT_TABLE_PATH, exc))
 
         self.skeleton_image_pub = rospy.Publisher(
             '~skeleton_image', Image, queue_size=1)
@@ -2196,26 +2177,26 @@ class HandshakePipelineNode(object):
             # できない)。
             self._latest_camera_info = None
             self.info_sub = rospy.Subscriber(
-                args.camera_info_topic, CameraInfo, self._on_camera_info,
+                CAMERA_INFO_TOPIC, CameraInfo, self._on_camera_info,
                 queue_size=1)
             # 既定の購読は待ち行列が無制限で、処理が追いつかないと古い画像を
             # 順に処理する (撮影から判定まで 0.5 秒前後遅れる) ので、待ち行列を
             # 1 にして古い画像を捨てる。
             sub_kwargs = dict(queue_size=1, buff_size=2 ** 26)
-            color_sub = message_filters.Subscriber(args.color_topic, Image,
+            color_sub = message_filters.Subscriber(COLOR_TOPIC, Image,
                                                    **sub_kwargs)
-            depth_sub = message_filters.Subscriber(args.depth_topic, Image,
+            depth_sub = message_filters.Subscriber(DEPTH_TOPIC, Image,
                                                    **sub_kwargs)
             self.sync = message_filters.ApproximateTimeSynchronizer(
                 [color_sub, depth_sub], queue_size=5, slop=0.1)
             self.sync.registerCallback(self._on_frame)
         self.joint_states_sub = rospy.Subscriber(
-            args.joint_states_topic, JointState, self._on_joint_states,
+            JOINT_STATES_TOPIC, JointState, self._on_joint_states,
             queue_size=1)
         self._latest_scan = None
         if args.base_correction == 'scan':
             self.scan_sub = rospy.Subscriber(
-                args.scan_topic, LaserScan, self._on_scan, queue_size=1)
+                self._scan_topic, LaserScan, self._on_scan, queue_size=1)
 
         # 画面 (viser) は --no-viewer なら作らない (表示は scripts/handshake_viewer.py
         # --ros が ~status・~plan から行う)。
@@ -2260,7 +2241,7 @@ class HandshakePipelineNode(object):
             self._reset('RESET ボタン')
 
         self._status_text = self.viewer._server.gui.add_markdown('')
-        self._setup_activity_panel(args)
+        self._setup_activity_panel()
         self.waypoint_slider = self.viewer._server.gui.add_slider(
             'waypoint', min=0, max=0, step=1, initial_value=0)
         self.play_checkbox = self.viewer._server.gui.add_checkbox(
@@ -2311,11 +2292,11 @@ class HandshakePipelineNode(object):
         self.viewer.add(self.robot_collision_overlay)
         remove_joint_angle_gui(self.viewer)
         remove_obstacles_gui(self.viewer)
-        self.viewer.show(open_browser=not args.no_open_browser)
+        self.viewer.show(open_browser=True)
         if not args.no_wait_for_client:
-            viewer_nav.wait_for_client(self.viewer, args.client_wait_timeout)
+            viewer_nav.wait_for_client(self.viewer)
 
-    def _setup_activity_panel(self, args):
+    def _setup_activity_panel(self):
         """3D の画角によらない状態パネル (今の動作とロボットのカメラ画像) を
         左上に浮かせて作る。"""
         gui = self.viewer._server.gui
@@ -2401,7 +2382,7 @@ class HandshakePipelineNode(object):
         回転は ``self._camera_optical_pos_rot`` (既定値なら ``(None, None)``) に控える。"""
         timeout = 3.0
         head_frame = self.robot.head_link.name
-        optical_frame = self.args.camera_optical_frame
+        optical_frame = CAMERA_OPTICAL_FRAME
         self._camera_optical_pos_rot = (None, None)
         try:
             transform = self.tf_buffer.lookup_transform(
@@ -2433,7 +2414,7 @@ class HandshakePipelineNode(object):
         """差し出し手判定の基準にするロボット手先の base_link 座標を返す
         (TF が引けなければ右腕の種の姿勢の手先位置)。"""
         return lookup_frame_position(
-            self.tf_buffer, self.args.base_frame, self.args.robot_hand_frame,
+            self.tf_buffer, BASE_FRAME, ROBOT_HAND_FRAME,
             self._robot_hand_position_fallback,
             warn_label='[run-camera-pipeline-test] ')
 
@@ -2447,7 +2428,7 @@ class HandshakePipelineNode(object):
     def _lookup_camera_to_base(self, header):
         """画像の ``header`` から base_link への TF を引く。"""
         return lookup_camera_to_base(
-            self.tf_buffer, self.args.base_frame, header)
+            self.tf_buffer, BASE_FRAME, header)
 
     def _lookup_odom_from_base(self, stamp=None):
         """``stamp`` (None なら最新) の odom <- base_link の 4x4 を返す
@@ -2455,7 +2436,7 @@ class HandshakePipelineNode(object):
         for when in ([stamp] if stamp is not None else []) + [rospy.Time(0)]:
             try:
                 transform = self.tf_buffer.lookup_transform(
-                    ODOM_FRAME, self.args.base_frame, when)
+                    ODOM_FRAME, BASE_FRAME, when)
                 return transform_to_matrix(transform.transform)
             except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
                     tf2_ros.ExtrapolationException):
@@ -2507,7 +2488,7 @@ class HandshakePipelineNode(object):
         if info_msg is None:
             rospy.logwarn_throttle(
                 5.0, '{} をまだ受信していないため、画像を処理しません。'.format(
-                    self.args.camera_info_topic))
+                    CAMERA_INFO_TOPIC))
             return
         # TF が引けなければカメラ座標系のままプレビューする (IK は base_link のみ)。
         transform = self._lookup_camera_to_base(color_msg.header)
@@ -2774,9 +2755,7 @@ class HandshakePipelineNode(object):
             # 見張りの重い方 (PoseLandmarker) はロボット、軽い方 (番号付け・
             # 見る人の選択・見渡し) はここ (_multi_person_view と同じ)。
             self.multi_watcher.lock(self.state not in ('idle', 'armed'))
-            self.multi_watcher.glance_enabled = (
-                self.args.head_glance and self.args.head_tracking
-                and self.state == 'armed')
+            self.multi_watcher.glance_enabled = self.state == 'armed'
             _view, switched = self.multi_watcher.apply(
                 remote_perception.unpack_watch_people(watch['people']),
                 watch['t'], watch['w'], watch['h'])
@@ -2855,22 +2834,18 @@ class HandshakePipelineNode(object):
                 self._viewer_camera_overlay = None
 
     # ------------------------------------------------------------------
-    # 複数人の見張り (--multi-person-model)
+    # 複数人の見張り (MULTI_PERSON_MODEL)
     # ------------------------------------------------------------------
-    def _start_multi_person_watcher(self, args):
+    def _start_multi_person_watcher(self):
         """見張り (``MultiPersonWatcher``) を別スレッドで動かす.
 
         PoseLandmarker は 1 回 70〜110 ms かかるので、画像の処理 (_on_frame) は
         待たせず、最新のフレームだけを渡して結果は次のフレームから使う。
         """
         self.multi_watcher = None
-        if args.far_mask_depth > 0:
-            print('[far-mask] 深度 {:.1f} m より遠い画素を塗ってから人・手を'
-                  '検出します。'.format(args.far_mask_depth))
-        if not args.multi_person_model or args.multi_person_model == 'none':
-            print('[multi-person] 見張りなし (1 人前提) で動かします。')
-            return
-        model_path = os.path.expanduser(args.multi_person_model)
+        print('[far-mask] 深度 {:.1f} m より遠い画素を塗ってから人・手を'
+              '検出します。'.format(FAR_MASK_DEPTH))
+        model_path = os.path.expanduser(MULTI_PERSON_MODEL)
         if not os.path.exists(model_path):
             print('[multi-person][WARN] 見張りのモデル {} が無いため、見張りなし '
                   '(1 人前提) で動かします。'.format(model_path))
@@ -2881,10 +2856,10 @@ class HandshakePipelineNode(object):
         self.multi_watcher = MultiPersonWatcher(
             model_path,
             chooser=TargetChooser(
-                switch_score=args.multi_person_switch_score,
-                switch_margin=args.multi_person_switch_margin,
-                switch_hold=args.multi_person_switch_hold))
-        if args.remote_perception:
+                switch_score=MULTI_PERSON_SWITCH_SCORE,
+                switch_margin=MULTI_PERSON_SWITCH_MARGIN,
+                switch_hold=MULTI_PERSON_SWITCH_HOLD))
+        if self.args.remote_perception:
             # PoseLandmarker はロボットで回し、結果を _on_remote_frame で受ける。
             print('[multi-person] 見張りを有効にしました (PoseLandmarker は'
                   'ロボット)。')
@@ -2939,9 +2914,7 @@ class HandshakePipelineNode(object):
         if result is not None:
             # 差し出しを確定した後は見る人を変えない。
             self.multi_watcher.lock(self.state not in ('idle', 'armed'))
-            self.multi_watcher.glance_enabled = (
-                self.args.head_glance and self.args.head_tracking
-                and self.state == 'armed')
+            self.multi_watcher.glance_enabled = self.state == 'armed'
             _view, switched = self.multi_watcher.apply(*result)
             if switched:
                 self._on_multi_person_switch()
@@ -2995,14 +2968,14 @@ class HandshakePipelineNode(object):
         return image
 
     def _far_masked(self, color, depth_m):
-        """``--far-mask-depth`` より遠い画素を塗った検出用の画像."""
-        max_depth = self.args.far_mask_depth
-        if (max_depth > 0 and depth_m.shape[:2] != color.shape[:2]
+        """``FAR_MASK_DEPTH`` より遠い画素を塗った検出用の画像."""
+        if (depth_m.shape[:2] != color.shape[:2]
                 and not self._far_mask_warned):
             self._far_mask_warned = True
             print('[far-mask] 深度 {} とカラー {} の大きさが違うため、遠くを塗らずに'
                   '検出します。'.format(depth_m.shape[:2], color.shape[:2]))
-        return PeoplePoseEstimator.mask_far_pixels(color, depth_m, max_depth)
+        return PeoplePoseEstimator.mask_far_pixels(
+            color, depth_m, FAR_MASK_DEPTH)
 
     def _reset_person_tracking(self):
         """前の人の追跡・平滑化・静止判定の履歴を捨てる."""
@@ -3185,7 +3158,7 @@ class HandshakePipelineNode(object):
                 n_approach=self._display_n_approach,
                 n_transition=n_transition,
                 real_pose_ref=self._real_pose_ref,
-                torso_surface_offset=self.args.torso_surface_offset)
+                torso_surface_offset=spik.DEFAULT_TORSO_SURFACE_OFFSET)
             try:
                 text = to_json(payload)
             except (TypeError, ValueError) as e:
@@ -5009,7 +4982,7 @@ class HandshakePipelineNode(object):
         # 接近の直線は首で顔を追い、螺旋に入ったら差し出し手の掌を追う (全身ゴール
         # 送信後に開始。螺旋の開始は time_list の累積時間)。押し込み直前の補正まで
         # 手の追跡も続ける。
-        self._set_hand_tracking(self.args.press_in_refine)
+        self._set_hand_tracking(True)
         offered_hand = result['offered_hand']
         follow_target = None
         if self._gaze_robot is not None:
@@ -5018,8 +4991,7 @@ class HandshakePipelineNode(object):
                 joint_names)
         follow_timers = []
         with self._scan_odometry_lock:
-            retarget = (self.args.approach_retarget
-                        and self._scan_odometry is not None)
+            retarget = self._scan_odometry is not None
 
         def on_approach_sent():
             self._set_face_tracking(True)
@@ -5062,7 +5034,6 @@ class HandshakePipelineNode(object):
         # 途中までの押し込み (partial) は人の手を待つので、止まらない押し込み
         # にはしない (通常の流れで _wait_partial_press を通す)。
         if (reach_boundary < len(display_waypoints)
-                and self.args.press_in_refine
                 and self.args.base_correction != 'none'
                 and not (result.get('post_process') or {}).get('partial')):
             no_stop = self._plan_no_stop(display_waypoints, reach_boundary,
@@ -5127,7 +5098,6 @@ class HandshakePipelineNode(object):
                 # 手の検出し直し・解き直しの間も腕が hover に着かないように。
                 self._extend_slow_hover(SLOW_HOVER_REFINE_TIME)
         elif (reach_boundary < len(display_waypoints)
-                and self.args.press_in_refine
                 and self.args.base_correction != 'none'
                 and start_odom_coords is not None
                 and final_traj_point is not None):
@@ -5163,20 +5133,18 @@ class HandshakePipelineNode(object):
             press_waypoints = press_done
         elif reach_boundary < len(display_waypoints):
             press_waypoints = display_waypoints[reach_boundary - 1:]
-            refined = None
             self._refined_post = None
-            if self.args.press_in_refine:
-                self._set_activity(STAGE_PRESS_REFINE)
-                base_error = None
-                if fold is None:
-                    base_error = self._hover_base_error(
-                        start_odom_coords, final_traj_point, ref_scan,
-                        exclude_centers)
-                refined = self._refine_press_in(
-                    press_waypoints[0], joint_names, result,
-                    base_error=base_error, fold=fold)
-                if refined is not None:
-                    press_waypoints = [press_waypoints[0]] + refined
+            self._set_activity(STAGE_PRESS_REFINE)
+            base_error = None
+            if fold is None:
+                base_error = self._hover_base_error(
+                    start_odom_coords, final_traj_point, ref_scan,
+                    exclude_centers)
+            refined = self._refine_press_in(
+                press_waypoints[0], joint_names, result,
+                base_error=base_error, fold=fold)
+            if refined is not None:
+                press_waypoints = [press_waypoints[0]] + refined
             if fold is not None:
                 press_waypoints = self._fold_base_move(
                     press_waypoints, fold['base_move'])
@@ -5190,7 +5158,7 @@ class HandshakePipelineNode(object):
                     press_waypoints, joint_names)
             # 横並び移動は接近中に解くのでまだ解いていないことがある
             # (裏の計画の job が無ければ _start_transition_resolve は何もしない)。
-            if self.args.press_in_refine and self._should_resolve(
+            if self._should_resolve(
                     motion, refined is not None):
                 self._start_transition_resolve(
                     motion, press_waypoints[-1], joint_names)
@@ -5259,20 +5227,20 @@ class HandshakePipelineNode(object):
             print('[execute] 横並び移動が解けなかったため、押し込みの姿勢のまま'
                   '向きを直して前進します。')
 
-        if (self.args.grasp_capture_duration > 0
+        if (GRASP_CAPTURE_DURATION > 0
                 and reach_boundary < len(display_waypoints)):
-            duration = self.args.grasp_capture_duration
+            duration = GRASP_CAPTURE_DURATION
             if do_transition or walk_without_transition:
                 # 握って待つ残りの時間の中で撮る。
                 duration = min(duration, press_end_time
-                               + self.args.side_by_side_delay - time.time())
+                               + SIDE_BY_SIDE_DELAY - time.time())
             if duration > 0:
                 self._capture_grasp_images(
                     press_waypoints[-1], joint_names, result, duration)
 
         if do_transition:
             self._set_activity(STAGE_TRANSITION_WAIT)
-            wait = press_end_time + self.args.side_by_side_delay - time.time()
+            wait = press_end_time + SIDE_BY_SIDE_DELAY - time.time()
             if wait > 0:
                 rospy.sleep(wait)
             # 押し込み後の姿勢から解き直せていればそれ (差は足さない)、
@@ -5299,7 +5267,7 @@ class HandshakePipelineNode(object):
             self._release_and_back_off(RELEASE_BACK_DISTANCE)
         elif walk_without_transition:
             self._set_activity(STAGE_TRANSITION_WAIT)
-            wait = press_end_time + self.args.side_by_side_delay - time.time()
+            wait = press_end_time + SIDE_BY_SIDE_DELAY - time.time()
             if wait > 0:
                 rospy.sleep(wait)
             dyaw, source = self._walk_heading_error()
@@ -5496,7 +5464,7 @@ class HandshakePipelineNode(object):
               '(waypoint {} 個)。'.format(len(waypoints)))
         self._execute_waypoint_segment(
             segment, joint_names,
-            min_segment_time=self.args.side_by_side_segment_time,
+            min_segment_time=TRANSITION_MIN_SEGMENT_TIME,
             on_sent=lambda: self._set_face_tracking(True))
         self._wait_joint_settle(
             '横並び移動終了', segment[-1], joint_names, robot_arm)
@@ -5594,7 +5562,7 @@ class HandshakePipelineNode(object):
             os.makedirs(out_dir, exist_ok=True)
             for i, (frame, frame_candidates) in enumerate(
                     zip(hand_frames, candidates)):
-                if not self.args.save_images:
+                if not self._save_images:
                     continue
                 color = frame['color']
                 cv2.imwrite(os.path.join(out_dir, 'frame{}_raw.png'.format(i)),
@@ -5640,7 +5608,7 @@ class HandshakePipelineNode(object):
                                                     candidates)]))))
             log_debug('[execute][refine] 手の再検出に失敗したときの{}を {} に '
                   '保存しました。'.format(
-                      '画像' if self.args.save_images else '検出結果',
+                      '画像' if self._save_images else '検出結果',
                       out_dir))
         except Exception as exc:  # noqa: BLE001  (保存失敗で実機動作を止めない)
             print('[execute][refine][WARN] 画像の保存に失敗しました ({})。'
@@ -5697,7 +5665,7 @@ class HandshakePipelineNode(object):
             os.makedirs(out_dir, exist_ok=True)
             for i, frame in enumerate(hand_frames):
                 frames.append(hand_frame_record(frame))
-                if not self.args.save_images:
+                if not self._save_images:
                     continue
                 prefix = os.path.join(out_dir, 'frame{:03d}'.format(i))
                 cv2.imwrite(prefix + '_raw.png', frame['color'])
@@ -5729,7 +5697,7 @@ class HandshakePipelineNode(object):
             json_io.save_json(os.path.join(out_dir, 'record.json'), json.loads(
                 to_json(dict(record, frames=frames))))
             print('[execute][grasp] 押し込み後の{} {} フレームを {} に保存しました。'
-                  .format('画像' if self.args.save_images else '検出結果',
+                  .format('画像' if self._save_images else '検出結果',
                           len(hand_frames), out_dir))
         except Exception as exc:  # noqa: BLE001  (保存失敗で実機動作を止めない)
             print('[execute][grasp][WARN] 画像の保存に失敗しました ({})。'
@@ -6148,7 +6116,7 @@ class HandshakePipelineNode(object):
         with self._lock:
             frozen = self._frozen_joint_positions
         collision_joints = (spik.shift_torso_joints_from_surface(
-            frozen, (0.0, 0.0), self.args.torso_surface_offset)
+            frozen, (0.0, 0.0), spik.DEFAULT_TORSO_SURFACE_OFFSET)
             if frozen else None)
         obstacle_links, obstacle_samples = phm.build_obstacle_cache(
             collision_joints)
@@ -6318,7 +6286,7 @@ class HandshakePipelineNode(object):
                        or name == offered_hand + 'Wrist' else p)
                 for name, p in frozen.items()}
         collision_joints = spik.shift_torso_joints_from_surface(
-            frozen, (0.0, 0.0), self.args.torso_surface_offset)
+            frozen, (0.0, 0.0), spik.DEFAULT_TORSO_SURFACE_OFFSET)
         return float(phm.verify_human_clearance(
             self.robot, joint_names, [waypoint],
             self.motion_verification_pairs,
@@ -7064,7 +7032,7 @@ class HandshakePipelineNode(object):
             rospy.sleep(0.005)
         if msg is None:
             print('[execute][scan][WARN] {} 秒以内に {} が届きませんでした。'
-                  .format(timeout, self.args.scan_topic))
+                  .format(timeout, self._scan_topic))
             return None, None
         points = self._scan_points(msg)
         return points, (None if points is None else msg)
@@ -7073,7 +7041,7 @@ class HandshakePipelineNode(object):
         """LaserScan ``msg`` を台車座標系の点群 ``(N, 2)`` にする (TF が引けなければ
         None)。"""
         transform = lookup_camera_to_base(
-            self.tf_buffer, self.args.base_frame, msg.header)
+            self.tf_buffer, BASE_FRAME, msg.header)
         if transform is None:
             return None
         matrix = transform_to_matrix(transform.transform)
@@ -7154,7 +7122,7 @@ class HandshakePipelineNode(object):
         しない)。"""
         try:
             transform = self.tf_buffer.lookup_transform(
-                ODOM_FRAME, self.args.base_frame, stamp,
+                ODOM_FRAME, BASE_FRAME, stamp,
                 rospy.Duration(timeout))
         except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
                 tf2_ros.ExtrapolationException):
@@ -8012,7 +7980,7 @@ class HandshakePipelineNode(object):
                 else spik.human_body_obstacles(
                     spik.shift_torso_joints_from_surface(
                         joint_positions, (0.0, 0.0),
-                        self.args.torso_surface_offset)))
+                        spik.DEFAULT_TORSO_SURFACE_OFFSET)))
             for obstacle_link in self._current_obstacle_links:
                 palm_plane_view.set_color(
                     obstacle_link, HUMAN_COLLISION_OBSTACLE_COLOR)
@@ -8157,14 +8125,8 @@ class HandshakePipelineNode(object):
 
 
 def build_arg_parser():
-    """ノードのオプション (保存した試行の解き直しツールも同じ既定値を使う)。"""
+    """ノードのオプション."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--color-topic', type=str,
-                        default='/camera/color/image_raw/decompressed')
-    parser.add_argument('--depth-topic', type=str,
-                        default='/camera/depth/image_raw/decompressed')
-    parser.add_argument('--camera-info-topic', type=str,
-                        default='/camera/color/camera_info')
     parser.add_argument(
         '--remote-perception', type=str, default='', metavar='NODE',
         help='人・手の検出をロボットの robot_perception_node.py (ノード名、例 '
@@ -8176,178 +8138,16 @@ def build_arg_parser():
         help='このノードの画面 (viser) を作らない。表示は '
              'scripts/handshake_viewer.py --ros で行う (ARM/RESET もそちらのボタン)。')
     parser.add_argument(
-        '--joint-states-topic', type=str, default='/joint_states',
-        help='画面のロボットを実機の姿勢で表示するときの関節角のトピック '
-             '(台車の位置は odom の TF)。')
-    parser.add_argument('--base-frame', type=str, default='base_link')
-    parser.add_argument(
-        '--camera-optical-frame', type=str,
-        default='camera_color_optical_frame',
-        help='視線 IK のカメラ光軸のフレーム (TF が引けなければ既定値)。')
+        '--no-wait-for-client', action='store_true',
+        help='viser のクライアント接続を待たない (無人の bag テスト用)。')
     parser.add_argument(
         '--base-correction', choices=['scan', 'none'],
         default='scan',
         help='押し込み前の台車位置補正の方法 (scan: /scan 照合、none: 補正しない)。')
-    parser.add_argument('--scan-topic', type=str, default='/scan')
-    parser.add_argument(
-        '--tf-cache-time', type=float, default=30.0,
-        help='tf2 バッファの保持時間 [秒] (マシン間の時計ずれ対策)。')
-    parser.add_argument(
-        '--client-wait-timeout', type=float, default=30.0,
-        help='viser のクライアント接続を待つ 1 回あたりの秒数。')
-    parser.add_argument(
-        '--no-open-browser', action='store_true',
-        help='ブラウザを自動で開かない。')
-    parser.add_argument(
-        '--no-wait-for-client', action='store_true',
-        help='viser のクライアント接続を待たない (無人の bag テスト用)。')
-    parser.add_argument('--min-detection-confidence', type=float, default=0.5)
-    parser.add_argument('--min-tracking-confidence', type=float, default=0.5)
-    parser.add_argument('--min-visibility', type=float, default=0.5)
-    parser.add_argument('--min-joints', type=int, default=6)
-    parser.add_argument('--max-z-diff', type=float, default=1.0)
-    parser.add_argument(
-        '--min-body-size', type=float, default=0.3,
-        help='関節の bbox 対角線長 [m] がこれ未満の骨格を棄却する。')
-    parser.add_argument(
-        '--max-body-size', type=float, default=2.5,
-        help='関節の bbox 対角線長 [m] がこれを超える骨格を棄却する。')
-    parser.add_argument(
-        '--max-limb-length', type=float, default=0.7,
-        help='四肢の区間長 [m] がこれを超えたら遠位側の関節を捨てる。')
-    parser.add_argument(
-        '--max-hand-segment-length', type=float, default=0.12,
-        help='手の区間長 [m] がこれを超えたら遠位側のランドマークを捨てる。')
-    parser.add_argument(
-        '--max-hand-reach', type=float, default=0.22,
-        help='手首からの距離 [m] がこれを超えた指のランドマークを捨てる。')
-    parser.add_argument('--depth-patch-size', type=int, default=3)
-    parser.add_argument(
-        '--joint-smoothing-mincutoff', type=float, default=0.5,
-        help='関節平滑化 (One Euro Filter) の最小カットオフ周波数 [Hz]。')
-    parser.add_argument(
-        '--joint-smoothing-beta', type=float, default=0.3,
-        help='One Euro Filter の速度依存カットオフの係数。')
-    parser.add_argument(
-        '--joint-smoothing-dcutoff', type=float, default=1.0,
-        help='One Euro Filter の速度推定のカットオフ周波数 [Hz]。')
-    parser.add_argument(
-        '--offer-score-min', type=float, default=0.65,
-        help='差し出し手と判定するスコアの閾値 (合成骨格は {:.2f})。'
-            .format(epp.OFFER_SCORE_MIN))
-    parser.add_argument(
-        '--max-person-distance', type=float, default=3.0,
-        help='人物からロボット手先までの距離 [m] の上限 (超えたら候補から外す、0 以下で無効)。')
-    parser.add_argument(
-        '--robot-hand-frame', type=str, default='r_eef_grasp_link',
-        help='差し出し手判定の基準にするロボット手先の TF フレーム。')
-    parser.add_argument(
-        '--multi-person-model', type=str,
-        default='~/.mediapipe/models/pose_landmarker_lite.task',
-        help='複数人の見張りに使う PoseLandmarker のモデル (既定は lite)。'
-             '空か none なら見張りなし (1 人前提)。ファイルが無ければ警告して'
-             '見張りなしで動かす。')
-    parser.add_argument(
-        '--far-mask-depth', type=float, default=2.5,
-        help='深度がこれ [m] より遠い画素を塗ってから見張り・骨格・手を検出する '
-             '(後ろの人だかりを見ない)。0 以下で無効。これまでの差し出しは体幹が'
-             'ロボットから 2.2 m 以内。')
-    parser.add_argument(
-        '--multi-person-switch-score', type=float, default=0.5,
-        help='見張りの候補スコア (0〜1) がこれ以上の人へ切り替えうる。')
-    parser.add_argument(
-        '--multi-person-switch-margin', type=float, default=0.25,
-        help='今見ている人より候補スコアがこれだけ高いときに切り替える。')
-    parser.add_argument(
-        '--multi-person-switch-hold', type=float, default=0.1,
-        help='上の条件がこの秒数続いたら切り替える。')
-    parser.add_argument(
-        '--attempts-per-pose', type=int,
-        default=spik.DEFAULT_ATTEMPTS_PER_POSE)
-    parser.add_argument(
-        '--collision-pairs', type=str,
-        default=os.path.join(_SCRIPTS_DIR, 'collision_pairs.json'))
-    parser.add_argument(
-        '--torso-surface-offset', type=float,
-        default=spik.DEFAULT_TORSO_SURFACE_OFFSET,
-        help='干渉判定用に体幹の関節をカメラから離れる向きへずらす距離 [m]。')
-    parser.add_argument(
-        '--base-x-range', type=float, nargs=2,
-        default=list(spik.DEFAULT_BASE_X_RANGE))
-    parser.add_argument(
-        '--base-y-range', type=float, nargs=2,
-        default=list(spik.DEFAULT_BASE_Y_RANGE))
-    parser.add_argument(
-        '--base-yaw-range', type=float, nargs=2,
-        default=list(spik.DEFAULT_BASE_YAW_RANGE))
-    parser.add_argument(
-        '--base-x-standing-margins', type=float, nargs='+',
-        default=list(spik.DEFAULT_BASE_X_STANDING_MARGINS),
-        help='台車の x 可動範囲を人の立ち位置 ±この幅 [m] に絞る (順に試す、'
-            '負は絞らない)。')
-    parser.add_argument(
-        '--front-offset-weight', type=float,
-        default=spik.DEFAULT_FRONT_OFFSET_WEIGHT,
-        help='IK 候補のコストに足す、台車の人の正面方向へのずれ [m] の重み。')
-    parser.add_argument(
-        '--facing-yaw-weight', type=float,
-        default=spik.DEFAULT_FACING_YAW_WEIGHT,
-        help='IK 候補のコストに足す、台車の向きのずれ [rad] の重み。')
     parser.add_argument(
         '--save-dir', type=str, default=None,
         help='試行ごとの骨格/掌/IK 結果/軌道の JSON の保存先 (既定: {}/<起動時刻>)。'
              '押し込み解き直しの失敗・把持画像もここ。'.format(LOG_ROOT))
-    # --- 軌道計画 (plan_handshake_motion.py と同じオプション・既定値) ---
-    parser.add_argument(
-        '--approach-distance', type=float,
-        default=phm.DEFAULT_APPROACH_DISTANCE,
-        help='接近開始位置の円の半径への上乗せ分 [m]。')
-    parser.add_argument(
-        '--base-max-vel', type=float, default=BASE_MAX_VEL,
-        help='台車の並進の速度上限 [m/s]。実機の base_controller の '
-             'max_velocity (aero_base_link.yaml) 以下にすること。')
-    parser.add_argument(
-        '--base-max-angvel', type=float,
-        default=execution_timing.BASE_MAX_ANGVEL,
-        help='台車の回転の速度上限 [rad/s]。実機の base_link_pan の '
-             'max_velocity 以下にすること。')
-    parser.add_argument(
-        '--n-waypoints', type=int, default=phm.DEFAULT_N_WAYPOINTS,
-        help='軌道の waypoint 数 (始点・終点を含む)。')
-    parser.add_argument(
-        '--max-iterations', type=int, default=phm.DEFAULT_MAX_ITERATIONS,
-        help='軌道最適化 (jaxls) の最大反復回数。')
-    parser.add_argument(
-        '--collision-activation-distance', type=float,
-        default=phm.DEFAULT_COLLISION_ACTIVATION_DISTANCE)
-    parser.add_argument(
-        '--background-optimizer-warmup', dest='background_optimizer_warmup',
-        action=argparse.BooleanOptionalAction, default=True,
-        help='軌道最適化 (jaxls) の準備を別プロセスで行い、最適化が要る人の計画だけ'
-             '完了を待つ (既定で有効、--no-background-optimizer-warmup で同一'
-             'プロセスの同期実行)。')
-    parser.add_argument(
-        '--force-optimize', action='store_true',
-        help='候補が検証に通っても必ず jaxls の軌道最適化まで実行する。')
-    parser.add_argument(
-        '--seed', type=int, default=None,
-        help='軌道計画の warm start を揺らす乱数シード。')
-    # --- 実機動作 ---
-    parser.add_argument(
-        '--auto-execute', action='store_true',
-        help='IK・軌道計画が成功したら実機 (台車・関節) を自動で動かす。')
-    parser.add_argument(
-        '--no-press-in-refine', dest='press_in_refine', action='store_false',
-        help='hover 到達後に手を検出し直して押し込み姿勢を補正しない。')
-    parser.add_argument(
-        '--no-approach-retarget', dest='approach_retarget',
-        action='store_false',
-        help='接近中 (螺旋〜到着 {:.1f} 秒前) に検出した掌に合わせて残りの台車'
-             '軌道をずらす再照準をしない (既定は有効、--base-correction scan '
-             'のときだけ)。'.format(RETARGET_LEAD_MIN))
-    parser.add_argument(
-        '--grasp-capture-duration', type=float, default=3.0,
-        help='押し込み後にカメラ画像を保存する秒数 (0 で保存しない)。')
     parser.add_argument(
         '--no-save-images', dest='save_images', action='store_false',
         help='カメラ画像 (押し込み後・押し込み前の手の再検出失敗) をファイルに '
@@ -8355,19 +8155,14 @@ def build_arg_parser():
              'record.json に残す。bag は record_camera_pipeline.launch '
              'save_images:=false で録る。')
     parser.add_argument(
-        '--no-speech-advice', dest='speech_advice', action='store_false',
-        help='失敗時に手の出し方の助言をしない。')
+        '--background-optimizer-warmup', dest='background_optimizer_warmup',
+        action=argparse.BooleanOptionalAction, default=True,
+        help='軌道最適化 (jaxls) の準備を別プロセスで行い、最適化が要る人の計画だけ'
+             '完了を待つ (既定で有効、--no-background-optimizer-warmup で同一'
+             'プロセスの同期実行)。')
     parser.add_argument(
-        '--side-by-side-segment-time', type=float, default=0.2,
-        help='横並び移動の 1 区間にかける最短時間 [秒]。')
-    parser.add_argument(
-        '--side-by-side-delay', type=float, default=4.0,
-        help='押し込み終了から横並び移動を始めるまでの時間 [秒]。')
-    parser.add_argument(
-        '--plan-time-limit', type=float, default=PLAN_TIME_LIMIT,
-        help='差し出された掌に対する計画 (IK -> 軌道計画 -> 横並び移動) 全体の'
-             '時間の上限 [秒]。超えたら残りの探索をやめて失敗にする '
-             '(0 以下で無制限)。')
+        '--auto-execute', action='store_true',
+        help='IK・軌道計画が成功したら実機 (台車・関節) を自動で動かす。')
     parser.add_argument(
         '--voicevox-url', type=str, default=VOICEVOX_ENGINE_URL,
         help='起動時に応答を確かめる VOICEVOX エンジンの URL (空で確かめない)。')
@@ -8383,7 +8178,6 @@ def build_arg_parser():
         '--speech-sound-action', type=str, default=None,
         help='発話に使う sound_play の action/topic 名 (既定は --speech-lang '
              'ごとの値)。')
-    # --- rosbag での実カメラ無しテスト ---
     parser.add_argument(
         '--bag', type=str, default=None,
         help='実カメラの代わりに再生する rosbag (内部で rosbag play を起動)。')
@@ -8393,13 +8187,6 @@ def build_arg_parser():
     parser.add_argument(
         '--no-robot-interface', action='store_true',
         help='実機 (AeroROSRobotInterface) に接続しない。')
-    parser.add_argument(
-        '--no-head-tracking', dest='head_tracking', action='store_false',
-        help='ARMED 中に首を人の方へ向けたり、見渡して人を探したりしない。')
-    parser.add_argument(
-        '--no-head-glance', dest='head_glance', action='store_false',
-        help='複数人の見張りがあるとき、選んだ人がしばらく手を出さなくても'
-             '左右を見渡さない。')
     parser.add_argument(
         '--no-clock-sync', dest='clock_sync', action='store_false',
         help='起動時にロボットとの時計ずれを見つけても Windows のタスク '
@@ -8612,9 +8399,10 @@ def _check_voicevox_engine(url):
               'docker_only:=true\033[0m'.format(url, exc))
 
 
-def remote_perception_remaps(args):
-    """``--remote-perception`` のときに細い回線を埋めないよう付け替えるトピック
-    (``rospy.init_node`` に渡す ``from:=to`` の並び)。``args.scan_topic`` も変える.
+def remote_perception_remaps(node):
+    """``--remote-perception`` (ロボットのノード名 ``node``) のときに細い回線を
+    埋めないよう付け替えるトピック (``rospy.init_node`` に渡す ``from:=to`` の
+    並び)。/scan はノードが ``NODE/scan`` を購読する.
 
     /tf (0.7 Mbit/s)・/scan (40 Hz、2.4 Mbit/s)・/odom (50 Hz、0.3 Mbit/s) をそのまま
     受けると回線が埋まり、検出結果も /joint_states も数秒遅れる (12/03 実機)。ロボットの
@@ -8623,15 +8411,12 @@ def remote_perception_remaps(args):
     scikit-robot が保存するだけなので、誰も出さないトピックへ付け替えて受けない
     (軌道のフィードバックは ``drop_action_feedback``)。
     """
-    prefix = args.remote_perception.rstrip('/')
+    prefix = node.rstrip('/')
     remaps = {'/tf': prefix + '/tf', '/odom': prefix + '/odom'}
     for name in REMOTE_UNUSED_CONTROLLER_STATE_TOPICS:
         remaps[name] = prefix + '/unused' + name
-    if args.scan_topic == '/scan':
-        args.scan_topic = prefix + '/scan'
-    print('[remote-perception] /tf・/odom・{} はロボットが絞ったものを受け、'
-          'コントローラの状態・軌道のフィードバックは受けません。'.format(
-              args.scan_topic))
+    print('[remote-perception] /tf・/odom・{}/scan はロボットが絞ったものを受け、'
+          'コントローラの状態・軌道のフィードバックは受けません。'.format(prefix))
     return ['{}:={}'.format(k, v) for k, v in remaps.items()]
 
 
@@ -8661,13 +8446,11 @@ def drop_action_feedback(ri):
 def main():
     parser = build_arg_parser()
     args, _ = parser.parse_known_args(rospy.myargv()[1:])
-    apply_base_max_vel(args.base_max_vel, args.base_max_angvel)
 
     log_path = setup_log_dir()
     print('[log] 詳細なログ ([debug] など) は画面に出さず {} 以下に試行 (人) '
           'ごとのファイルで保存します (起動時: {})。'.format(LOG_DIR, log_path))
-    if args.remote_perception and args.save_images:
-        args.save_images = False
+    if args.remote_perception:
         print('[log] --remote-perception: カメラ画像は PC に届かないので保存'
               'しません (検出結果は ~detections と record.json に残します)。')
     elif not args.save_images:
@@ -8690,7 +8473,7 @@ def main():
 
     init_argv = sys.argv
     if args.remote_perception:
-        init_argv = sys.argv + remote_perception_remaps(args)
+        init_argv = sys.argv + remote_perception_remaps(args.remote_perception)
     rospy.init_node('run_camera_pipeline_test', argv=init_argv)
     import qprof
     qprof.install()  # MFIX_QPROF のときだけ時間の内訳を測る (無ければ何もしない)
