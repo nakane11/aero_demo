@@ -4611,8 +4611,12 @@ class HandshakePipelineNode(object):
             if joint.name in real_index and joint.name not in head_joint_names]
         initial_neck_p = gaze_robot.neck_p_joint.joint_angle()
         scan_yaw = np.deg2rad(HEAD_SCAN_YAW_DEG)
-        scan_pitches = [initial_neck_p + np.deg2rad(offset)
-                        for offset in HEAD_SCAN_PITCH_OFFSETS_DEG]
+        # 視線のモデルの首の可動域 (restrict_neck_range で実機の届く範囲に狭めたもの) で切る。
+        neck_p_joint = gaze_robot.neck_p_joint
+        scan_pitches = [
+            float(np.clip(initial_neck_p + np.deg2rad(offset),
+                          neck_p_joint.min_angle, neck_p_joint.max_angle))
+            for offset in HEAD_SCAN_PITCH_OFFSETS_DEG]
         mode = None  # 'face' / 'track' / 'scan' / None (止めている)
         # 見渡しの (首ヨー, 首ピッチ) の止まる向きの列と次の添字。
         scan_steps = []
