@@ -21,6 +21,17 @@ MIN_SEGMENT_TIME = 1.0 / 15.0
 BASE_MAX_VEL = 0.40  # [m/s] 実機の base_link_x/y の max_velocity
 BASE_MAX_ANGVEL = 1.2  # [rad/s] 実機の base_link_pan の max_velocity
 
+# 台車の 4 輪 (メカナム) の速度の係数。ロボットの aero_ros_controller が指令速度
+# から車輪の速度を出す式 (aero_description/typeJSK/controllers/
+# AeroBaseController.hh の ktheta・kv) と同じ。最も速い車輪の速度 [rad/s] は
+# 台車の系の速度で |WHEEL_K_YAW·ω| + WHEEL_K_XY·(|vx| + |vy|)。
+WHEEL_K_YAW = 5.58199
+WHEEL_K_XY = 13.1579
+# 最も速い車輪の速度の上限 [rad/s]。実機では約 500 deg/s を超えるとモーターが
+# 頭打ちになり、回転も並進も指令より少なくなる (600〜700 deg/s で回転 0.85 倍・
+# 並進 0.73 倍)。上の速度上限を回転と並進で同時に出すと 600〜730 deg/s になる。
+BASE_MAX_WHEEL_SPEED = math.radians(480.0)
+
 # 指令で使う速度上限の割合。3 次スプライン瞬間速度の最大がこの割合になるよう
 # 区間の時間を決める (limited_time_list)。
 VEL_LIMIT_RATIO = 0.9
@@ -104,6 +115,34 @@ def hermite_peaks(deltas, times, point_vel, norm=False):
     inside = (a != 0.0) & (t_star > 0.0) & (t_star < seg_times)
     return (np.where(inside, np.maximum(peak, np.abs(v_star)), peak),
             np.maximum(np.abs(acc0), np.abs(acc1)))
+
+
+def base_wheel_speed(velocity):
+    """台車の系の速度 ``[..., (vx, vy, vyaw)]`` で最も速い車輪の速度 [rad/s]。"""
+    v = np.asarray(velocity, dtype=np.float64)
+    return (WHEEL_K_YAW * np.abs(v[..., 2])
+            + WHEEL_K_XY * (np.abs(v[..., 0]) + np.abs(v[..., 1])))
+
+
+def base_wheel_peaks(deltas, times, point_vel, start_yaws):
+    """台車の各区間 (先頭の系の ``[dx, dy, dyaw]``) を 3 次エルミート補間で
+    動かしたときの、最も速い車輪の速度の最大値 ``(区間数,)``。並進の速度は
+    各時刻の向き (区間の始めの向き ``start_yaws`` + 区間内の回転) で台車の系へ
+    回してから見る (101 点で評価する)。"""
+    n_samples = 101
+    seg_times = times[:, None]
+    a, b, v0 = _hermite_coefficients(deltas, times, point_vel)
+    # t: (区間数, n_samples, 1)、速度: (区間数, n_samples, 3)
+    t = (np.linspace(0.0, 1.0, n_samples)[None, :] * seg_times)[:, :, None]
+    vel = 3.0 * a[:, None] * t ** 2 + 2.0 * b[:, None] * t + v0[:, None]
+    turned = (a[:, None, 2:] * t ** 3 + b[:, None, 2:] * t ** 2
+              + v0[:, None, 2:] * t)[:, :, 0]
+    yaw = np.asarray(start_yaws, dtype=np.float64)[:, None] + turned
+    cos_yaw, sin_yaw = np.cos(yaw), np.sin(yaw)
+    body = np.stack([cos_yaw * vel[..., 0] + sin_yaw * vel[..., 1],
+                     -sin_yaw * vel[..., 0] + cos_yaw * vel[..., 1],
+                     vel[..., 2]], axis=-1)
+    return np.max(base_wheel_speed(body), axis=1)
 
 
 def joint_max_velocities(joints, controlled_joint_names=None):
@@ -212,6 +251,7 @@ def limited_time_list(arm_deltas, arm_max_vel, base_points, time_list,
                       log=None, base_start_velocity=None):
     """区間ごとの所要時間を、律速する軸の指令の速度・加速度の最大値がちょうど
     上限 (× ``VEL_LIMIT_RATIO``、加速度は ``ACCEL_TIME``) になるよう決めて返す。
+    台車は最も速い車輪の速度も ``BASE_MAX_WHEEL_SPEED`` に収める。
     ``time_list`` は区間ごとの下限。
 
     ``arm_deltas``: 区間ごとの関節角の差 ``(区間数, 関節数)``、``arm_max_vel``:
@@ -251,6 +291,10 @@ def limited_time_list(arm_deltas, arm_max_vel, base_points, time_list,
         if speed > limit_xy:
             start[:2] *= limit_xy / speed
         start[2] = float(np.clip(start[2], -limit_yaw, limit_yaw))
+        # 車輪の速度も同じく頭打ちにする (区間先頭の系 = 台車の系)。
+        wheel = float(base_wheel_speed(start))
+        if wheel > BASE_MAX_WHEEL_SPEED:
+            start *= BASE_MAX_WHEEL_SPEED / wheel
         base_start_velocity = start
 
     def peak_ratios(times):
@@ -275,6 +319,9 @@ def limited_time_list(arm_deltas, arm_max_vel, base_points, time_list,
                 * VEL_LIMIT_RATIO
             vel_ratios.append(
                 np.stack([vel_xy, vel_yaw[:, 0]], axis=1) / vel_limit)
+            wheel = base_wheel_peaks(base_deltas, times, point_vel,
+                                     points[:-1, 2])
+            vel_ratios.append(wheel[:, None] / BASE_MAX_WHEEL_SPEED)
             acc_ratios.append(
                 np.stack([acc_xy, acc_yaw[:, 0]], axis=1)
                 / (vel_limit / ACCEL_TIME))

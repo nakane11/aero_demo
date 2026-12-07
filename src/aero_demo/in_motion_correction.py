@@ -10,6 +10,8 @@ import math
 
 import numpy as np
 
+from aero_demo.execution_timing import base_wheel_speed
+
 # 掌が計画からこれ以上ずれていたら誤検出とみなして補正しない [m]。
 MAX_PALM_ERROR = 0.25
 # 作り直した軌道で、元の軌道より進行方向の速度がこれ以上は戻らないこと [m/s]。
@@ -149,11 +151,38 @@ def hermite_peak_speed(points):
     return peak
 
 
-def monotone_tail(build, shift, direction, max_speed=None):
+def hermite_peak_wheel_speed(points):
+    """点列を (x, y, yaw) ごとに 3 次エルミート補間したときの、最も速い車輪の
+    速度の最大値 [rad/s]。並進の速度は各時刻の向きで台車の系へ回してから見る。"""
+    peak = 0.0
+    tau = np.linspace(0.0, 1.0, HERMITE_SAMPLES)[:, None]
+    for (t0, p0, v0, y0, w0), (t1, p1, v1, y1, w1) in zip(points[:-1],
+                                                          points[1:]):
+        duration = t1 - t0
+        if duration <= 0.0:
+            continue
+        q0, q1 = np.array([*p0, y0]), np.array([*p1, y1])
+        u0, u1 = np.array([*v0, w0]), np.array([*v1, w1])
+        a = (u0 + u1) / duration ** 2 - 2.0 * (q1 - q0) / duration ** 3
+        b = 3.0 * (q1 - q0) / duration ** 2 - (2.0 * u0 + u1) / duration
+        t = tau * duration
+        velocity = 3.0 * a * t ** 2 + 2.0 * b * t + u0
+        yaw = (a[2] * t ** 3 + b[2] * t ** 2 + u0[2] * t)[:, 0] + q0[2]
+        c, s = np.cos(yaw), np.sin(yaw)
+        body = np.stack([c * velocity[:, 0] + s * velocity[:, 1],
+                         -s * velocity[:, 0] + c * velocity[:, 1],
+                         velocity[:, 2]], axis=-1)
+        peak = max(peak, float(np.max(base_wheel_speed(body))))
+    return peak
+
+
+def monotone_tail(build, shift, direction, max_speed=None,
+                  max_wheel_speed=None):
     """``build(shift)`` の点列のうち、進行方向の速度が元の軌道 (``build(0)``)
-    より ``REVERSE_TOLERANCE`` 以上戻らず、並進の速さが ``max_speed`` (None
-    なら見ない) を超えないものを、``shift`` を ``TAIL_SCALES`` の順に縮めながら
-    探して ``(points, scale)`` で返す (見つからなければ ``(None, None)``)。"""
+    より ``REVERSE_TOLERANCE`` 以上戻らず、並進の速さが ``max_speed``、最も
+    速い車輪の速度が ``max_wheel_speed`` (None なら見ない) を超えないものを、
+    ``shift`` を ``TAIL_SCALES`` の順に縮めながら探して ``(points, scale)`` で
+    返す (見つからなければ ``(None, None)``)。"""
     base = build(np.zeros(2))
     if base is None:
         return None, None
@@ -162,6 +191,8 @@ def monotone_tail(build, shift, direction, max_speed=None):
     # 元の軌道がすでに上限を超えていても、それ以上は増やさない。
     speed_cap = None if max_speed is None else max(
         max_speed, hermite_peak_speed(base))
+    wheel_cap = None if max_wheel_speed is None else max(
+        max_wheel_speed, hermite_peak_wheel_speed(base))
     for scale in TAIL_SCALES:
         points = build(np.asarray(shift, dtype=np.float64) * scale)
         if points is None:
@@ -169,6 +200,9 @@ def monotone_tail(build, shift, direction, max_speed=None):
         if hermite_velocity_along(points, direction) < floor:
             continue
         if speed_cap is not None and hermite_peak_speed(points) > speed_cap:
+            continue
+        if (wheel_cap is not None
+                and hermite_peak_wheel_speed(points) > wheel_cap):
             continue
         return points, scale
     return None, None

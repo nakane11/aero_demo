@@ -73,3 +73,32 @@ def test_monotone_tail_shrinks_a_backward_shift():
     # 大きく手前へ (後退を要する) ずらすと縮めても通らない。
     points, scale = imc.monotone_tail(build, [-0.25, 0.0], direction)
     assert points is None or scale < 1.0
+
+
+def test_peak_wheel_speed_rotates_to_the_body_frame():
+    # 向き 45 度のまま odom の x へ 0.2 m/s: 台車の系では (0.141, -0.141)。
+    yaw = np.pi / 4
+    points = [(0.0, np.zeros(2), np.array([0.2, 0.0]), yaw, 0.0),
+              (1.0, np.array([0.2, 0.0]), np.array([0.2, 0.0]), yaw, 0.0)]
+    expected = imc.base_wheel_speed([0.2 * np.cos(yaw), -0.2 * np.sin(yaw),
+                                     0.0])
+    assert abs(imc.hermite_peak_wheel_speed(points) - expected) < 1e-9
+    # その場で 1 rad/s 回る。
+    points = [(0.0, np.zeros(2), np.zeros(2), 0.0, 1.0),
+              (1.0, np.zeros(2), np.zeros(2), 1.0, 1.0)]
+    assert abs(imc.hermite_peak_wheel_speed(points)
+               - imc.base_wheel_speed([0.0, 0.0, 1.0])) < 1e-9
+
+
+def test_monotone_tail_keeps_the_wheel_speed():
+    direction = [1.0, 0.0]
+    shift = [0.1, 0.05]
+    points, scale = imc.monotone_tail(_build, shift, direction)
+    assert scale == 1.0
+    # 元の軌道の最大を上限にすると、速くなるずらしは縮めるか諦める。
+    cap = imc.hermite_peak_wheel_speed(_build(np.zeros(2)))
+    points, scale = imc.monotone_tail(_build, shift, direction,
+                                      max_wheel_speed=cap * 0.5)
+    assert points is None or scale < 1.0
+    if points is not None:
+        assert imc.hermite_peak_wheel_speed(points) <= cap + 1e-9

@@ -6612,10 +6612,12 @@ class HandshakePipelineNode(object):
                 np.array([x, y]), current_velocity, yaw, twist.angular.z,
                 state['shifts'] + [(shift, elapsed)])
 
-        # 後退は許す (進行方向の速度の下限は見ない) が、速さの上限は守る。
+        # 後退は許す (進行方向の速度の下限は見ない) が、速さと車輪の速度の
+        # 上限は守る。
         points, scale = in_motion_correction.monotone_tail(
             build, delta_odom, np.zeros(2),
-            max_speed=BASE_MAX_VEL * VEL_LIMIT_RATIO)
+            max_speed=BASE_MAX_VEL * VEL_LIMIT_RATIO,
+            max_wheel_speed=execution_timing.BASE_MAX_WHEEL_SPEED)
         if points is None:
             record['reason'] = state['last_reason'] = 'late_or_fast'
             self._log_debug(record)
