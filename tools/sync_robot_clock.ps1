@@ -28,6 +28,7 @@ param(
 )
 
 $TaskName = 'SyncRobotClock'
+$TaskTimeLimitMin = 10  # [min] タスクの実行時間の上限
 $FallbackRobot = '192.168.96.215'
 
 # run_camera_pipeline_test.py が残したロボットのホスト (WiFi の切り替えで番地が変わるので、
@@ -162,8 +163,11 @@ if ($Install) {
     $t2 = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 30)
     # 最上位の特権で実行すればUACなしでWindows側も直せる
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest -LogonType Interactive
+    # 同時に 1 つしか動かないので、止まった実行が残ると次の起動 (run_camera_pipeline_test.py
+    # からも) がずっと待たされる。正常なら引き戻しの待ち 300 秒と測定で収まるので 10 分で打ち切る
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes $TaskTimeLimitMin)
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($t1, $t2) `
-        -Principal $principal -Force -ErrorAction Stop | Out-Null
+        -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
     exit 0
 }
 
