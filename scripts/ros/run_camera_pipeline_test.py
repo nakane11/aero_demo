@@ -435,6 +435,9 @@ BASE_CORRECTION_POSITION_TOLERANCE = 0.025  # [m]
 BASE_CORRECTION_ANGLE_TOLERANCE = math.radians(5.0)  # [rad]
 # /scan 照合による移動量推定 (--base-correction scan)。
 SCAN_CAPTURE_TIMEOUT = 0.5  # [s] 呼び出し後に新しいスキャンが届くまで待つ上限
+# [s] 基準スキャンを待つ上限。スキャンは差し出しの確定で購読を始めるので、
+# 回線越しの購読の立ち上がりを含めて長めに待つ (台車を動かすのは取れてから)。
+REF_SCAN_CAPTURE_TIMEOUT = 2.0
 SCAN_MAX_RANGE = 10.0  # [m] これより遠い点は使わない
 SCAN_HUMAN_EXCLUDE_RADIUS = 0.5  # [m] 人の関節 (xy) 近傍の点は使わない
 # 照合結果を採用する品質の下限/上限 (満たさなければ odom で代用)。
@@ -2337,9 +2340,11 @@ class HandshakePipelineNode(object):
             JOINT_STATES_TOPIC, JointState, self._on_joint_states,
             queue_size=1)
         self._latest_scan = None
-        if args.base_correction == 'scan':
-            self.scan_sub = rospy.Subscriber(
-                self._scan_topic, LaserScan, self._on_scan, queue_size=1)
+        # スキャンは差し出しの確定〜前進前の向き直しだけ購読する (_set_scan_wanted)。
+        self.scan_sub = None
+        self._scan_sub_lock = threading.Lock()
+        self._scan_wanted = False
+        self._executing = False
 
         # 画面 (viser) は --no-viewer なら作らない (表示は scripts/handshake_viewer.py
         # --ros が ~status・~plan から行う)。
@@ -3188,6 +3193,8 @@ class HandshakePipelineNode(object):
             self._initial_pose_done.clear()
             self._head_tracking_yaw = None
         self.state = 'armed'
+        if not self._executing:
+            self._set_scan_wanted(False)
         if move_to_initial_pose and self.ri is not None:
             self._set_activity(STAGE_INITIAL_POSE)
         else:
@@ -3203,6 +3210,8 @@ class HandshakePipelineNode(object):
         """IDLE に戻す (計画の表示も消す)。"""
         self._reset_view()
         self.state = 'idle'
+        if not self._executing:
+            self._set_scan_wanted(False)
         self._set_activity(STAGE_IDLE)
         self._retry_reference = None
         self._latest_offer_selection = None
@@ -3434,8 +3443,10 @@ class HandshakePipelineNode(object):
                 self._pre_move = None
                 print('[pre-move][WARN] 待機点を決める処理で例外が起きました '
                       '({!r})。台車は動かさずに計画します。'.format(exc))
+        # 台車が動く前の基準スキャン・実行中の照合のためにスキャンを購読する。
+        self._set_scan_wanted(True)
         if self.ri is not None:
-            # 基準スキャンを取ってから、差し出した手を見て顔へ戻す。
+            # 基準スキャンを取りながら、差し出した手を見て顔へ戻す。
             look_at = palms[offered_hand]['position']
             threading.Thread(target=self._capture_ref_then_nod,
                              args=(self._pre_move, look_at),
@@ -3453,7 +3464,11 @@ class HandshakePipelineNode(object):
                                             offered_hand, offer_check)
         finally:
             self._busy = False
+            # 実行するなら state を変える前に印を付け、購読を切らない。
+            self._executing = outcome == 'execute'
             self.state = 'result'
+            if not self._executing:
+                self._set_scan_wanted(False)
             with self._lock:
                 self._handshake_total_time = time.time() - handshake_t0
         if outcome == 'execute':
@@ -4314,18 +4329,41 @@ class HandshakePipelineNode(object):
             self._nod_done.set()
 
     def _capture_ref_then_nod(self, pre_move, look_at):
-        """台車を待機点へ動かすなら、うなずき始める前 (台車が止まっている間) に
-        基準スキャンとそのときの odom を ``pre_move`` に取ってからうなずく。
-        区間先頭 (補正の基準) はこの動く前の位置になる。"""
+        """台車を待機点へ動かすなら、今 (台車が止まっている間) の odom を
+        ``pre_move`` に取り、基準スキャンを別スレッドで取りながらうなずく.
+
+        うなずきで動くのは首だけで LiDAR は台車にあるので、台車が動き出す前
+        (``_send_pre_move_after_nod``・実行は ``ref_ready`` を待つ) に取れば
+        同じ。スキャンは差し出しの確定で購読を始めるので、届くまで回線越しに
+        少しかかる (うなずきは待たせない)。区間先頭 (補正の基準) はこの動く前の
+        位置になる。"""
         if pre_move is not None:
             try:
                 pre_move['start_odom'] = self.ri.odom
-                if self.args.base_correction == 'scan':
-                    pre_move['ref_scan'] = self._capture_scan_msg()
-            except Exception as exc:  # noqa: BLE001  (取れなければ odom だけで補正)
-                print('[pre-move][WARN] 動く前の基準スキャンを取れませんでした '
+            except Exception as exc:  # noqa: BLE001  (取れなければ送る直前の odom)
+                print('[pre-move][WARN] 動く前の odom を取れませんでした '
                       '({!r})。'.format(exc))
+            if self.args.base_correction == 'scan':
+                threading.Thread(target=self._capture_pre_move_ref,
+                                 args=(pre_move,), daemon=True).start()
+            else:
+                pre_move['ref_ready'].set()
         self._nod_head(look_at)
+
+    def _capture_pre_move_ref(self, pre_move):
+        """動く前の基準スキャンを ``pre_move['ref_scan']`` に取り、``ref_ready`` を
+        set する (取れなければ odom だけで補正)。"""
+        try:
+            t0 = time.time()
+            pre_move['ref_scan'] = self._capture_scan_msg(
+                timeout=REF_SCAN_CAPTURE_TIMEOUT)
+            log_debug('[pre-move] 基準スキャンを {:.2f} 秒で取りました。'.format(
+                time.time() - t0))
+        except Exception as exc:  # noqa: BLE001
+            print('[pre-move][WARN] 動く前の基準スキャンを取れませんでした '
+                  '({!r})。'.format(exc))
+        finally:
+            pre_move['ref_ready'].set()
 
     def _neck_toward(self, current_av, target):
         """実機の関節角 ``current_av`` の首 (ヨー・ピッチ) だけを、カメラ光軸が
@@ -4367,7 +4405,7 @@ class HandshakePipelineNode(object):
             return
         pre_move = dict(end=end, state='pending', plan_failed=False,
                         start_odom=None, ref_scan=None, sent_time=None,
-                        duration=None)
+                        duration=None, ref_ready=threading.Event())
         self._pre_move = pre_move
         threading.Thread(target=self._send_pre_move_after_nod,
                          args=(pre_move, handshake_t0), daemon=True).start()
@@ -4379,6 +4417,12 @@ class HandshakePipelineNode(object):
         ``_send_no_stop_approach`` の ``splice``)。計画が既に失敗していれば
         動かさない。"""
         self._nod_returning.wait(timeout=10.0)
+        # 基準スキャンは台車が動き出す前に取る (_capture_ref_then_nod)。
+        t0 = time.time()
+        if not pre_move['ref_ready'].is_set():
+            pre_move['ref_ready'].wait(timeout=REF_SCAN_CAPTURE_TIMEOUT + 1.0)
+            print('[pre-move] 基準スキャンを {:.2f} 秒待ってから台車を動かします。'
+                  .format(time.time() - t0))
         with self._pre_move_lock:
             if (pre_move is not self._pre_move
                     or pre_move['state'] != 'pending'
@@ -4924,6 +4968,8 @@ class HandshakePipelineNode(object):
             self._set_face_tracking(False)
             self._end_hand_follow()
             self._set_hand_tracking(False)
+            self._executing = False
+            self._set_scan_wanted(False)
 
     def _fail_before_execution(self):
         """計画は通ったが実行の直前に横並び移動が解けていないと分かったとき
@@ -5094,10 +5140,13 @@ class HandshakePipelineNode(object):
         scan_odometry_stop = None
         if self.args.base_correction == 'scan':
             if pre_move is not None:
-                # うなずき始める前 (動く前の位置) に取ったもの。骨格と同じ系。
+                # 動く前の位置で取ったもの (取り終わるまで待つ)。骨格と同じ系。
+                pre_move['ref_ready'].wait(
+                    timeout=REF_SCAN_CAPTURE_TIMEOUT + 1.0)
                 ref_scan, ref_msg = pre_move.get('ref_scan') or (None, None)
             else:
-                ref_scan, ref_msg = self._capture_scan_msg()
+                ref_scan, ref_msg = self._capture_scan_msg(
+                    timeout=REF_SCAN_CAPTURE_TIMEOUT)
             with self._lock:
                 frozen = self._frozen_joint_positions
             if frozen:
@@ -5416,6 +5465,7 @@ class HandshakePipelineNode(object):
             dyaw, source = self._walk_heading_error()
             if (dyaw is not None
                     and abs(dyaw) > WALK_WITHOUT_TRANSITION_MAX_TURN):
+                self._set_scan_wanted(False)
                 print('[execute] 前進の向きまで {:+.1f}deg 回る必要があり、押し'
                       '込みの姿勢のまま回るには大きい (上限 {:.0f}deg、{}) ため、'
                       '前進せずに手を離します。'.format(
@@ -5487,6 +5537,8 @@ class HandshakePipelineNode(object):
         self._set_activity(STAGE_WALK_FORWARD)
         spoken = self._say(self.speech['walk_forward'], wait=True)
         self._turn_to_walk_heading()
+        # スキャンを使うのは向き直しまで (前進・手を離す・下がる・お辞儀は使わない)。
+        self._set_scan_wanted(False)
         spoken.wait(SPEECH_RESULT_TIMEOUT)
         point = [float(distance), 0.0, 0.0]
         sec, = self._limited_time_list(
@@ -7149,6 +7201,31 @@ class HandshakePipelineNode(object):
         """odom の ``Coordinates`` を ``[x, y, yaw]`` にする。"""
         return np.array([coords.translation[0], coords.translation[1],
                          matrix2ypr(coords.rotation)[0]])
+
+    def _set_scan_wanted(self, wanted):
+        """スキャンを使うあいだ (差し出しの確定〜前進前の向き直し) だけ購読する.
+
+        スキャンは、台車が動く前の基準スキャン、接近〜横並び移動の間の順に
+        つなぐ照合 (押し込み前の補正と前進の向きの測定) にしか使わない。
+        --remote-perception ではロボットのノードが購読者のいるときだけ
+        ``~scan`` (10 Hz、約 0.3 Mbit/s) を送るので、人を待つ間 (IDLE・ARMED) と
+        前進前の向き直しの後は購読をやめて回線を空ける。購読を始めてから
+        届くまでの間は、基準スキャンを ``REF_SCAN_CAPTURE_TIMEOUT`` まで待つ。
+        """
+        self._scan_wanted = wanted
+        need = (self.args.base_correction == 'scan' and self.ri is not None
+                and self._scan_wanted)
+        with self._scan_sub_lock:
+            if need and self.scan_sub is None:
+                self.scan_sub = rospy.Subscriber(
+                    self._scan_topic, LaserScan, self._on_scan, queue_size=1)
+                log_debug('[scan] {} の購読を始めました ({})。'.format(
+                    self._scan_topic, self.state))
+            elif not need and self.scan_sub is not None:
+                self.scan_sub.unregister()
+                self.scan_sub = None
+                log_debug('[scan] {} の購読をやめました ({})。'.format(
+                    self._scan_topic, self.state))
 
     def _on_scan(self, msg):
         # 受信時刻は PC の時計で持つ (ロボットとの時計ずれの影響を受けない)。
