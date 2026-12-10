@@ -46,7 +46,7 @@ from sensor_msgs.msg import (
     CameraInfo, CompressedImage, Image, JointState, LaserScan)
 from std_msgs.msg import String, UInt8MultiArray
 from speech_recognition_msgs.msg import SpeechRecognitionCandidates
-from std_srvs.srv import SetBool, Trigger, TriggerResponse
+from std_srvs.srv import Empty, SetBool, Trigger, TriggerResponse
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _SCRIPTS_DIR = os.path.dirname(_THIS_DIR)
@@ -301,6 +301,14 @@ VOICE_ARM_TOPIC = '/speech_to_text'
 VOICE_ARM_REQUEST = re.compile('手を?(繋|つな)|(繋|つな)いで')
 VOICE_ARM_IGNORE = re.compile(r'[\s、。,.!！?？]')
 VOICE_ARM_REPLY = 'いいよ、手を出してね'
+# 音声認識 (ロボットの ros_speech_recognition、常時聞き取り) は声で ARM する IDLE
+# のときだけ動かす。動いている間は音が大きくなるたびに音声を Google へ送る
+# (ロボットの回線の上りを使い、ロボット自身の発話も拾う)。start を続けて 2 回
+# 呼ぶと聞き取りが二重になるので、必ず stop してから呼ぶ。start は周りの音の
+# 大きさを測るので約 1 秒かかる。
+SPEECH_RECOGNITION_START = '/speech_recognition/start'
+SPEECH_RECOGNITION_STOP = '/speech_recognition/stop'
+SPEECH_RECOGNITION_WAIT = 5.0  # [s] 起動時にサービスを待つ・終了時に動かし直すのを待つ上限
 # 横並びの後、手をつないだまま台車を前へ進める距離と、それにかける最短時間
 # (人が付いて歩ける速さにするため)、進む前の発話。
 WALK_FORWARD_DISTANCE = 1.5  # [m]
@@ -2315,6 +2323,12 @@ class HandshakePipelineNode(object):
         self.voice_sub = rospy.Subscriber(
             VOICE_ARM_TOPIC, SpeechRecognitionCandidates, self._on_voice,
             queue_size=1)
+        # 音声認識は IDLE のときだけ動かす (_voice_recognition_loop)。
+        self._voice_state_changed = threading.Event()
+        self._voice_applied = None  # 最後に入れた状態 (True: 動かした) or None
+        if not args.bag:
+            threading.Thread(target=self._voice_recognition_loop,
+                             daemon=True).start()
 
         if args.remote_perception:
             self._setup_remote_perception(args.remote_perception)
@@ -3193,6 +3207,7 @@ class HandshakePipelineNode(object):
             self._initial_pose_done.clear()
             self._head_tracking_yaw = None
         self.state = 'armed'
+        self._voice_state_changed.set()
         if not self._executing:
             self._set_scan_wanted(False)
         if move_to_initial_pose and self.ri is not None:
@@ -3210,6 +3225,7 @@ class HandshakePipelineNode(object):
         """IDLE に戻す (計画の表示も消す)。"""
         self._reset_view()
         self.state = 'idle'
+        self._voice_state_changed.set()
         if not self._executing:
             self._set_scan_wanted(False)
         self._set_activity(STAGE_IDLE)
@@ -3238,6 +3254,63 @@ class HandshakePipelineNode(object):
             return
         self._arm('声「{}」'.format(transcript))
         self._say(self.speech['voice_arm_reply'])
+
+    def _voice_recognition_loop(self):
+        """ロボットの音声認識を IDLE のときだけ動かし、ほかでは止める.
+
+        声で ARM するのは IDLE のときだけなので、ARMED・計画・実行・結果の間は
+        止めて、音声を Google へ送る分の回線とロボット自身の発話の誤認識を
+        なくす。サービスが無ければ何もしない (動いていれば常に聞き取る)。
+        起動時も stop してから start する (前の実行で止めたままでも戻る)。
+        """
+        try:
+            rospy.wait_for_service(SPEECH_RECOGNITION_STOP,
+                                   timeout=SPEECH_RECOGNITION_WAIT)
+        except rospy.ROSException:
+            print('[voice][WARN] {} が無いため、音声認識の入り切りはしません '
+                  '(動いていれば常に聞き取ります)。'.format(
+                      SPEECH_RECOGNITION_STOP))
+            return
+        start = rospy.ServiceProxy(SPEECH_RECOGNITION_START, Empty)
+        stop = rospy.ServiceProxy(SPEECH_RECOGNITION_STOP, Empty)
+        rospy.on_shutdown(self._restore_voice_recognition)
+        while not rospy.is_shutdown():
+            wanted = self.state == 'idle'
+            if wanted != self._voice_applied:
+                try:
+                    stop()
+                    self._voice_applied = False
+                    if wanted:
+                        start()
+                        self._voice_applied = True
+                    print('[voice] 音声認識を{}。'.format(
+                        '動かしました (IDLE)' if wanted
+                        else '止めました ({})'.format(self.state)))
+                except (rospy.ServiceException, rospy.ROSException) as exc:
+                    rospy.logwarn_throttle(
+                        10.0, '[voice] 音声認識の入り切りに失敗しました '
+                        '({})。'.format(exc))
+                    time.sleep(1.0)
+                continue  # 呼んでいる間に状態が変わっていれば続けて直す
+            self._voice_state_changed.wait(0.5)
+            self._voice_state_changed.clear()
+
+    def _restore_voice_recognition(self):
+        """終わるときは音声認識を動かした状態に戻す (止めたままにしない)."""
+        if self._voice_applied is True:
+            return
+
+        def call():
+            try:
+                rospy.ServiceProxy(SPEECH_RECOGNITION_STOP, Empty)()
+                rospy.ServiceProxy(SPEECH_RECOGNITION_START, Empty)()
+                print('[voice] 終了するので音声認識を動かし直しました。')
+            except Exception as exc:  # noqa: BLE001
+                print('[voice][WARN] 終了時に音声認識を動かし直せませんでした '
+                      '({!r})。'.format(exc))
+        thread = threading.Thread(target=call, daemon=True)
+        thread.start()
+        thread.join(SPEECH_RECOGNITION_WAIT)
 
     def _on_reset_service(self, _req):
         if self.state in ('solving',):
