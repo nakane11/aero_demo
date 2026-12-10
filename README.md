@@ -275,7 +275,7 @@ PoseLandmarker) をロボットの `scripts/ros/robot_perception_node.py` で行
 ロボットには aero_demo を置かない (ロボットからは GitHub に入れず、Python も 3.8)。
 `tools/robot_perception/deploy.sh` が使うファイルだけをロボットの `~/aero_perception/`
 へ scp で写す: `robot_perception_node.py`・`tools/robot_perception/` の `run.sh`・
-`record.sh`・`setup_venv.sh`・`src/aero_demo/` のうち
+`record.sh`・`netlog.sh`・`setup_venv.sh`・`src/aero_demo/` のうち
 `remote_perception.DEPLOY_MODULES` のモジュール・見張りのモデル
 (`~/.mediapipe/models/pose_landmarker_lite.task`)・版 (`VERSION`)。初回は venv
 `~/venv/aero_perception` (mediapipe 0.10.9) も作る。直すのは aero_demo の方で、
@@ -319,14 +319,34 @@ PC で /tf や画像を購読するほかのもの (rviz・`rostopic hz`・
 回線に乗り、/joint_states が数秒遅れて実機の動作が止まる。
 
 ```bash
-# PC: PC のノードの出力とロボットの検出結果だけ
+# PC: PC のノードの出力 (~detections・~status・~plan) とロボットへの指示だけ
+# (検出結果 /robot_perception/frames はロボットで録る。PC で録ると 2 本目が流れる)
 roslaunch aero_demo record_camera_pipeline.launch remote:=true
-# ロボット: /scan・/tf・/joint_states・コントローラなど (IMAGES=1 でカメラ画像も、
-# 画像なしで 1 分約 30 MB、空きが 5 GB 未満なら録らない)
+# ロボット: /scan・/tf・/joint_states・検出結果・コントローラなど (IMAGES=1 でカメラ
+# 画像も、画像なしで 1 分約 30 MB、空きが 5 GB 未満なら録らない)
 ssh -t leus@100.90.41.113 'bash ~/aero_perception/record.sh'
 # 終わったらロボットの ~/aero_perception/bags/ から PC へ取ってくる (試行中は回線を使うのでしない)
 scp leus@100.90.41.113:aero_perception/bags/robot_<日時>.bag data/bags/
 ```
+
+通信量 (SIM の量など) を測るときは、ロボットで外への口と tailscale0 の量を、PC で
+ノードのトピックごとの量を 1 秒ごとに記録し、区間 (起動・待機・ARM から実行の
+終わりまで) ごと・トピックごとにまとめる。どちらも記録のために回線は使わない
+(PC はノード自身が数えている値を読む)。
+
+```bash
+# 試行の前に
+ssh leus@100.90.41.113 'bash ~/aero_perception/netlog.sh start'
+python3 tools/robot_perception/busstats.py   # ノードと同じ rossetmaster/rossetip で、ノードより先に
+# 試行の後に (busstats は Ctrl-C)
+ssh leus@100.90.41.113 'bash ~/aero_perception/netlog.sh stop'
+scp leus@100.90.41.113:aero_perception/netlog/net_<時刻>.csv data/net_usage/
+python3 tools/robot_perception/summarize_net.py data/net_usage/net_<時刻>.csv data/net_usage/bus_<時刻>.csv
+```
+
+12/10 に SIM (USB テザリング、tailscale は中継のみ) で測ると、待機中の上りが
+0.77 Mbit/s (1 時間あたり約 440 MB)、そのうち約 3 割は tailscale の外 (パケットごとの
+中継の上乗せ) だった。片道の遅れは約 40 ms で、ばらつきは 99% が +0.17 秒以内。
 
 カメラ画像は PC に届かないので、押し込み後などの画像は保存しない
 (検出結果は `~detections`・`record.json` に残る)。画面の画像はロボットが骨格の

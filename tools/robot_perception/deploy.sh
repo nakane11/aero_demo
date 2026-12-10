@@ -17,7 +17,7 @@ trap 'rm -rf "$STAGE"' EXIT
 
 mkdir -p "$STAGE/src/aero_demo" "$STAGE/models"
 cp "$ROOT/scripts/ros/robot_perception_node.py" "$HERE/run.sh" \
-   "$HERE/record.sh" "$HERE/setup_venv.sh" "$STAGE/"
+   "$HERE/record.sh" "$HERE/netlog.sh" "$HERE/setup_venv.sh" "$STAGE/"
 # 写すモジュールは remote_perception.DEPLOY_MODULES (PC がロボットのコードと比べる
 # ハッシュも同じ並びで作る)。
 MODULES=$(sed -n "/^DEPLOY_MODULES = (/,/)/p" "$ROOT/src/aero_demo/remote_perception.py" \
