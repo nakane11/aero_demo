@@ -22,12 +22,13 @@
 
        細い回線 (run_camera_pipeline_test.py remote-perception) では remote:=true:
          roslaunch aero_demo record_camera_pipeline.launch remote:=true
-       PC のノードの出力 (~detections・~status・~plan) とロボットの検出結果
-       (/robot_perception/frames・control) だけを録る。rosbag は PC のノードとは別に
-       購読するので、/scan・/tf などを PC で録ると約 3.8 Mbit/s が回線に乗り、
-       /joint_states が数秒遅れて実機の動作が止まった (12/03)。ロボットのトピックは
-       ロボットの上で tools/robot_perception/record.sh (~/aero_perception/record.sh)
-       で録る。
+       PC のノードの出力 (~detections・~status・~plan) とロボットへの指示
+       (/robot_perception/control) だけを録る (どれも PC の中で済み回線を通らない)。
+       rosbag は PC のノードとは別に購読するので、/scan・/tf などを PC で録ると約
+       3.8 Mbit/s が回線に乗り、/joint_states が数秒遅れて実機の動作が止まった
+       (12/03)。ロボットの検出結果 (/robot_perception/frames、PC で録ると 2 本目が
+       約 0.1 Mbit/s 流れる) とロボットのトピックは、ロボットの上で
+       tools/robot_perception/record.sh (~/aero_perception/record.sh) で録る。
   -->
 
   <!-- 保存先 (rosbag record -o の接頭辞。末尾に日時が付く)。
@@ -121,7 +122,6 @@
   <node pkg="rosbag" type="record" name="record_camera_pipeline" output="screen"
         if="$(arg remote)"
         args="-o $(arg prefix) --buffsize=2048
-              $(arg pipeline_topics)
-              $(arg remote_node)/frames $(arg remote_node)/control
+              $(arg pipeline_topics) $(arg remote_node)/control
               $(arg extra_topics)" />
 </launch>
