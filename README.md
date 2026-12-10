@@ -305,10 +305,12 @@ PC がロボットのトピックをそのまま受けると、/scan (40 Hz) だ
 /tf 0.7、/odom 0.3、コントローラの状態 0.3、動いている間の軌道のフィードバック
 0.5 Mbit/s あり、回線 (DERP の中継で 1〜2 Mbit/s) が埋まって検出結果も
 /joint_states も数秒遅れる。`--remote-perception` のときは、ロボットのノードが
-絞って出し直す `/robot_perception/tf` (odom -> base_link・map -> odom は毎回、
-腕・首のリンクは 2 Hz、地図の場所の印などは出さない)・`/robot_perception/scan`
-(10 Hz・強度なし)・`/robot_perception/odom` (20 Hz) を受け、使っていない
-コントローラの状態と軌道のフィードバックは受けない (合計 約 0.8 Mbit/s)。
+絞って出し直す `/robot_perception/tf` (odom -> base_link は 25 Hz、腕・首のリンクは
+2 Hz、map -> odom などの地図の変換は出さない)・`/robot_perception/scan`
+(10 Hz・強度なし、差し出しの確定から前進前の向き直しまでだけ)・
+`/robot_perception/odom` (10 Hz) を受け、使っていないコントローラの状態と軌道の
+フィードバックは受けない。細い回線ではメッセージ 1 つごとに中継の上乗せが付くので、
+量より数を減らすのが効く。
 PC で /tf や画像を購読するほかのもの (rviz・`rostopic hz`・
 `handshake_viewer.py --ros` など) は立てない。
 

@@ -18,8 +18,8 @@ PC のノードが受ける /tf・/scan・/odom も、絞って ``~tf``・``~sca
 出し直す (PC は ``--remote-perception`` のときこちらを受ける)。そのままでは /scan
 (40 Hz) が 2.4 Mbit/s、/tf が 0.7 Mbit/s、/odom (50 Hz) が 0.3 Mbit/s あり、sanshiro
 の回線 (DERP の中継で 1〜2 Mbit/s) を埋めて検出結果も /joint_states も数秒遅れる。
-/tf は odom -> base_link と map -> odom だけ毎回、地図の場所の印・
-地図の階層は出さず、残り (腕・首のリンク) は ``RELAY_TF_RATE`` Hz に間引く
+/tf は odom -> base_link を ``RELAY_TF_BASE_RATE`` Hz に、残り (腕・首のリンク) は
+``RELAY_TF_RATE`` Hz に間引き、地図の変換 (map -> odom など)・場所の印・階層は出さない
 (PC は関節角を /joint_states から得る)。/scan は ``RELAY_SCAN_RATE`` Hz に間引き、
 強度を落とす (scan から base_link までは /tf_static)。/odom は ``RELAY_ODOM_RATE``
 Hz に間引く。
@@ -75,16 +75,23 @@ PAIR_BUFFER = 8        # 持っておくカラー・深度の枚数 (カラー 3
 PAIR_SLOP = 0.1        # [s] これよりずれた組は作らない (PC の同期と同じ)
 PAIR_TOLERANCE = 0.02  # [s] これ以内のずれは同じとみなし、新しい組を優先する
 WATCH_RATE_LOCKED = 2.0  # [Hz] 差し出しを確定した後の見張りの回数
-# ~tf へ毎回出す変換 (親, 子)。PC は台車位置の補正で scan の時刻の odom を引く。
-RELAY_TF_EVERY = {('odom', 'base_link'), ('map', 'odom')}
-# ~tf へ出さない変換 ('親>子'、先頭の / は除く): 地図の場所の印 (map>closet など)
-# と地図の階層 (eng8/6f>map など、名前に / を含む)。PC は使わない。
-RELAY_TF_DROP = re.compile(r'^map>(?!odom$)|>map$|/')
+# ~tf に台車の変換 (odom -> base_link、ロボットでは 50 Hz) を出す回数 [Hz]。PC は
+# 台車位置の補正で scan (RELAY_SCAN_RATE) の時刻の odom を前後から補って引き、
+# 引くのを SCAN_ODOMETRY_TF_WAIT (0.1 秒) まで待つ。50 Hz の 1 つおきにする。
+# 細い回線ではメッセージ 1 つごとに中継・暗号化の上乗せ (約 170 B) が付くので、
+# 量より数が効く (SIM で上りの約 3 割が上乗せだった、12/10)。
+RELAY_TF_BASE = ('odom', 'base_link')
+RELAY_TF_BASE_RATE = 25.0
+# ~tf へ出さない変換 ('親>子'、先頭の / は除く): 地図の変換 (map>odom は amcl が
+# 40 Hz で出すが PC は使わない)・地図の場所の印 (map>closet など)・地図の階層
+# (eng8/6f>map など、名前に / を含む)。
+RELAY_TF_DROP = re.compile(r'^map>|>map$|/')
 # ~tf に出す腕・首などのリンクの変換の回数 [Hz] (PC は手先の位置の目安に最新を
-# 引くだけ)、~scan・~odom に出す回数 [Hz] (ロボットでは 40 Hz・50 Hz)。
+# 引くだけ)、~scan・~odom に出す回数 [Hz] (ロボットでは 40 Hz・50 Hz)。~odom は
+# 実機の接続 (ri.odom) が今の台車の位置・速度を読むだけ。
 RELAY_TF_RATE = 2.0
 RELAY_SCAN_RATE = 10.0
-RELAY_ODOM_RATE = 20.0
+RELAY_ODOM_RATE = 10.0
 # 表示用の画像 (~overlay/compressed)。400 px・2 Hz・画質 70 では 0.4 Mbit/s あった
 # ので小さくした (0.06 Mbit/s)。
 OVERLAY_RATE = 0.5  # [Hz]
@@ -490,27 +497,28 @@ class RobotPerceptionNode(object):
         if self.relay_tf_pub.get_num_connections() == 0:
             return
         now = time.time()
-        period = 1.0 / RELAY_TF_RATE
         out = []
         for transform in msg.transforms:
             parent = transform.header.frame_id.lstrip('/')
             child = transform.child_frame_id.lstrip('/')
-            if (parent, child) in RELAY_TF_EVERY:
-                out.append(transform)
-                continue
             key = parent + '>' + child
             if RELAY_TF_DROP.search(key):
                 continue
+            # 入力の周期 (台車は 20 ms) の揺れで 1 つ飛ばさないよう、周期より
+            # 少し短い間隔で通す。
+            period = 0.9 / (RELAY_TF_BASE_RATE if (parent, child) == RELAY_TF_BASE
+                            else RELAY_TF_RATE)
             if now - self._relay_tf_last.get(key, 0.0) >= period:
                 self._relay_tf_last[key] = now
                 out.append(transform)
         if out:
             self.relay_tf_pub.publish(TFMessage(transforms=out))
 
-    def _relay_due(self, name, rate, pub):
-        """``name`` の出し直しを今行うか (``rate`` Hz に間引く、購読者がいるときだけ)。"""
+    def _relay_due(self, name, rate, pub, slack=1.0):
+        """``name`` の出し直しを今行うか (``rate`` Hz に間引く、購読者がいるときだけ)。
+        ``slack`` < 1 で間隔を少し縮め、入力の周期の揺れで 1 つ飛ばさないようにする。"""
         now = time.time()
-        if (now - self._relay_last[name] < 1.0 / rate
+        if (now - self._relay_last[name] < slack / rate
                 or pub.get_num_connections() == 0):
             return False
         self._relay_last[name] = now
@@ -525,7 +533,7 @@ class RobotPerceptionNode(object):
 
     def _on_odom_relay(self, msg):
         if self._relay_due('odom', RELAY_ODOM_RATE,
-                           self.relay_odom_pub):
+                           self.relay_odom_pub, slack=0.9):
             self.relay_odom_pub.publish(msg)
 
 
