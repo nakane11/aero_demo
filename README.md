@@ -3,6 +3,30 @@
 MediaPipe 形式の骨格・掌の
 位置姿勢を推定して、viser ビューアで可視化するためのツール群。
 
+## 実機の手つなぎを立ち上げる
+
+PC (WSL) の、ロボットの ROS マスターにつないだ端末 (`rossetmaster 100.90.41.113; rossetip`)
+で 1 つのコマンドで立ち上げる。後ろの引数は `scripts/ros/run_camera_pipeline_test.py`
+にそのまま渡す。Ctrl-C でノードを止めると、裏で立てたもの (ロボットの上のものも)
+を止めて片付ける。VOICEVOX のエンジン (`roslaunch voicevox voicevox_texttospeech.launch
+docker_only:=true use_gpu:=true`) は別に立てる。
+
+```bash
+# ふだん (PC で検出): decompress.launch を裏で立ててノードを動かす
+bash tools/start_handshake.sh --auto-execute
+# 細い回線 (SIM・sanshiro、ロボットで検出): ロボットの run.sh・頭 -> カメラの TF・
+# 通信量の計測も立て、ノードに --remote-perception を付ける。終わると通信量を区間
+# (起動・待機・ARM から実行の終わりまで) ごとに表示し、data/net_usage/ に残す
+REMOTE=1 bash tools/start_handshake.sh --auto-execute
+# 録画も (REMOTE=1 なら PC は remote:=true、ロボットは record.sh。IMAGES=1 で
+# ロボットでカメラ画像も録る)
+REMOTE=1 RECORD=1 bash tools/start_handshake.sh --auto-execute
+```
+
+裏で立てたものの出力は `/tmp/start_handshake/<時刻>/` に残る。ロボットのコードを
+変えたら先に `bash tools/robot_perception/deploy.sh` で配る。個々の手順は
+「実カメラ入力」「細い回線 (sanshiro など) ではロボットで検出する」の節。
+
 ## パイプライン
 
 1. **`scripts/generate_random_human_poses.py`**
