@@ -12,10 +12,11 @@ tailscale の中の量 (差は中継・暗号化の上乗せと、tailscale を�
 メッセージの中身) を出す。区間は bus の記録の状態 (``~status``) から切る:
 
 - 起動: run_camera_pipeline_test が立ち上がってから「待機中」(準備が終わる) まで
-- 待機: 「待機中」から最初の ARM まで
+- 待機: 「待機中」から最初の ARM まで、と試行の終わりから次の ARM まで
 - 試行 N: ARM (IDLE・終わった試行の後で ARMED になったとき) から「実行を終了
-  しました」(エラーなら「実行中にエラー」、RESET なら IDLE) まで。計画の失敗で
-  ARMED に戻るのは同じ試行に含める
+  しました」(エラーなら「実行中にエラー」) か IDLE (実行が終わると自動で戻る) まで。
+  計画の失敗で ARMED に戻るのは同じ試行に含める。実機を動かす前に RESET した
+  ものは「ARM の後に RESET」と書く
 - 全体: 記録の全部
 ロボットと PC の時計のずれ (数十 ms) は 1 秒刻みなので無視する。
 """
@@ -69,25 +70,35 @@ def segments(timeline):
                  None)
     out.append(('起動', start, ready if ready is not None else timeline[-1][0]))
     trial, trial_start, prev_state = 0, None, None
-    first_arm = None
+    executed = False  # この試行で実機の実行 (result) まで進んだか
+    wait_start = ready  # 待機の始まり (試行の外で IDLE になった時刻)
     for t, state, stage in timeline:
         if state == 'armed' and trial_start is None and prev_state != 'armed':
+            if wait_start is not None and t > wait_start:
+                name = '待機 (最初の ARM まで)' if trial == 0 else \
+                    '待機 (試行 {} の後)'.format(trial)
+                out.append((name, wait_start, t))
+            wait_start = None
             trial += 1
-            trial_start = t
-            if first_arm is None:
-                first_arm = t
-        elif trial_start is not None and (stage in STAGE_ENDS or state == 'idle'):
-            how = '' if stage in STAGE_ENDS else ' (RESET で終わり)'
-            if stage == STAGE_ENDS[1]:
-                how = ' (エラー)'
-            out.append(('試行 {}{}'.format(trial, how), trial_start, t))
-            trial_start = None
+            trial_start, executed = t, False
+        elif trial_start is not None:
+            executed = executed or state == 'result'
+            if stage in STAGE_ENDS or state == 'idle':
+                if stage == STAGE_ENDS[1]:
+                    how = ' (エラー)'
+                elif stage in STAGE_ENDS or executed:
+                    how = ''
+                else:
+                    how = ' (ARM の後に RESET)'
+                out.append(('試行 {}{}'.format(trial, how), trial_start, t))
+                trial_start = None
+                wait_start = t if state == 'idle' else None
+        elif state == 'idle' and wait_start is None and t >= (ready or t):
+            wait_start = t  # エラーの後に RESET して IDLE に戻った
         prev_state = state
     if trial_start is not None:
         out.append(('試行 {} (記録の終わりまで)'.format(trial), trial_start,
                     timeline[-1][0]))
-    if ready is not None and first_arm is not None and first_arm > ready:
-        out.insert(1, ('待機 (最初の ARM まで)', ready, first_arm))
     return out
 
 

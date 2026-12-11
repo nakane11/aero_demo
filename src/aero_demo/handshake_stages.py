@@ -35,7 +35,7 @@ STAGE_TRANSITION = ('横並び移動',
                     'つないだ手を体の横へ下ろしながら横並びへ (首は顔を追う)')
 STAGE_WALK_FORWARD = ('手をつないで前進', '台車だけ前へ進む (首は正面)')
 STAGE_RELEASE_BACK = ('手を離して後退', '初期姿勢へ戻しながら台車を下げる')
-STAGE_DONE = ('実行を終了しました', 'RESET で最初から')
+STAGE_DONE = ('実行を終了しました', '待機中に戻ります')
 STAGE_ERROR = ('実行中にエラーが起きました', '端末のログを確認してください')
 # 裏の計算 (状態の補足に出す)。
 BACKGROUND_TRANSITION_REFINE = '裏で横並びの寄せを計算中'

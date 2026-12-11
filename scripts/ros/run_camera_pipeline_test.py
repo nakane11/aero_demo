@@ -5027,10 +5027,13 @@ class HandshakePipelineNode(object):
             seen = self._head_person_seen
             self._head_person_ref = (
                 None if seen is None else self._seen_target_odom(seen))
+        done = False
         try:
             if self._execute_on_robot_body() != 'failed':
                 self._set_activity(STAGE_DONE)
+                done = True
         except Exception:
+            # エラーは RESET するまで画面に残す。
             self._set_activity(STAGE_ERROR)
             raise
         finally:
@@ -5043,6 +5046,10 @@ class HandshakePipelineNode(object):
             self._set_hand_tracking(False)
             self._executing = False
             self._set_scan_wanted(False)
+        if done and self.state == 'result':
+            # 終わったら IDLE に戻し、RESET を押さなくても次の ARM (ボタン・声)
+            # を受け付ける。実行中に ARM されていれば (armed) そのまま。
+            self._reset('実行の終了')
 
     def _fail_before_execution(self):
         """計画は通ったが実行の直前に横並び移動が解けていないと分かったとき
