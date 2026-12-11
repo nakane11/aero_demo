@@ -34,6 +34,14 @@ case "$MASTER_HOST" in
     exit 1 ;;
 esac
 ROBOT=${ROBOT:-leus@$MASTER_HOST}
+# ノードは aero-uv の venv (Python 3.11) で動かす (システムの python3 は 3.8 で、
+# argparse.BooleanOptionalAction などが無く起動しない)。venv を有効にしていない
+# 端末からでも動くよう、既定でその python を使う (PYTHON で変えられる)。
+PYTHON=${PYTHON:-$HOME/venv/aero-uv/bin/python}
+if [ ! -x "$PYTHON" ]; then
+  echo "[start] $PYTHON がありません。PYTHON=<python のパス> で指定してください。" >&2
+  exit 1
+fi
 
 PIDS=()        # PC の裏のもの (setsid で別のグループ、Ctrl-C は届かない)
 ROBOT_SSH=()   # ロボットで立てたものの ssh
@@ -122,5 +130,5 @@ else
   [ "$RECORD" = 1 ] && start_bg record roslaunch launch/record_camera_pipeline.launch
 fi
 
-echo "[start] python3 scripts/ros/run_camera_pipeline_test.py ${NODE_ARGS[*]}"
-python3 scripts/ros/run_camera_pipeline_test.py "${NODE_ARGS[@]}"
+echo "[start] $PYTHON scripts/ros/run_camera_pipeline_test.py ${NODE_ARGS[*]}"
+"$PYTHON" scripts/ros/run_camera_pipeline_test.py "${NODE_ARGS[@]}"
